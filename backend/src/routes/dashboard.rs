@@ -82,8 +82,6 @@ type CheckSummary = (
     Option<String>,
 );
 
-type UptimeSummary = (String, i64, i64);
-
 #[derive(Deserialize)]
 struct HistoryQuery {
     #[serde(default = "default_range")]
@@ -120,29 +118,23 @@ async fn dashboard(State(state): State<AppState>) -> AppResult<Json<serde_json::
     )
     .fetch_all(&state.pool)
     .await?;
-    let cutoff = (Utc::now() - Duration::hours(24)).to_rfc3339();
-    let uptime_rows: Vec<UptimeSummary> = sqlx::query_as(
-        "SELECT monitor_id, COUNT(*) AS total, \
-         SUM(CASE WHEN status = 'up' THEN 1 ELSE 0 END) AS up \
-         FROM monitor_checks WHERE checked_at >= ? GROUP BY monitor_id",
-    )
-    .bind(&cutoff)
-    .fetch_all(&state.pool)
-    .await?;
     let checks: Vec<CheckSummary> = sqlx::query_as(
-        "SELECT monitor_id, status, checked_at, latency_ms, status_code, error_message FROM ( \
-            SELECT monitor_id, status, checked_at, latency_ms, status_code, error_message, \
-                   ROW_NUMBER() OVER (PARTITION BY monitor_id ORDER BY checked_at DESC, id DESC) AS row_num \
-            FROM monitor_checks WHERE checked_at >= ? \
-         ) WHERE row_num <= 30 ORDER BY monitor_id, checked_at",
+        "WITH active_monitors AS ( \
+            SELECT id FROM monitors WHERE service_id IS NOT NULL AND enabled = 1 AND monitor_type <> 'cert' \
+         ) \
+         SELECT c.monitor_id, c.status, c.checked_at, c.latency_ms, c.status_code, c.error_message \
+         FROM active_monitors m \
+         JOIN monitor_checks c ON c.monitor_id = m.id \
+         WHERE c.id IN ( \
+            SELECT id FROM monitor_checks WHERE monitor_id = m.id ORDER BY checked_at DESC, id DESC LIMIT 30 \
+         ) \
+         ORDER BY c.monitor_id, c.checked_at",
     )
-    .bind(&cutoff)
     .fetch_all(&state.pool)
     .await?;
     let refresh_interval_sec = setting_i64(&state, "dashboard_refresh_interval_sec", 30).await?;
     let monitors_by_service = monitors_by_service(&monitors);
     let checks_by_monitor = checks_by_monitor(checks);
-    let uptime_by_monitor = uptime_by_monitor(uptime_rows);
 
     let groups = groups
         .into_iter()
@@ -151,14 +143,7 @@ async fn dashboard(State(state): State<AppState>) -> AppResult<Json<serde_json::
                 .iter()
                 .filter(|service| service.group_id == group.id)
                 .cloned()
-                .map(|service| {
-                    dashboard_service(
-                        service,
-                        &monitors_by_service,
-                        &checks_by_monitor,
-                        &uptime_by_monitor,
-                    )
-                })
+                .map(|service| dashboard_service(service, &monitors_by_service, &checks_by_monitor))
                 .collect(),
             group,
         })
@@ -184,7 +169,6 @@ fn dashboard_service(
     service: Service,
     monitors_by_service: &HashMap<String, Vec<MonitorSummary>>,
     checks_by_monitor: &HashMap<String, Vec<CheckSummary>>,
-    uptime_by_monitor: &HashMap<String, (i64, i64)>,
 ) -> DashboardService {
     let related = monitors_by_service
         .get(&service.id)
@@ -196,7 +180,7 @@ fn dashboard_service(
         .unwrap_or("unknown");
     let monitor_tracks = related
         .iter()
-        .map(|item| monitor_track(item, checks_by_monitor, uptime_by_monitor))
+        .map(|item| monitor_track(item, checks_by_monitor))
         .collect();
     DashboardService {
         icon_url: service.icon_value.clone(),
@@ -227,12 +211,6 @@ fn checks_by_monitor(checks: Vec<CheckSummary>) -> HashMap<String, Vec<CheckSumm
     by_monitor
 }
 
-fn uptime_by_monitor(rows: Vec<UptimeSummary>) -> HashMap<String, (i64, i64)> {
-    rows.into_iter()
-        .map(|(monitor_id, total, up)| (monitor_id, (total, up)))
-        .collect()
-}
-
 async fn setting_i64(state: &AppState, key: &str, fallback: i64) -> AppResult<i64> {
     let value: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key = ?")
         .bind(key)
@@ -246,7 +224,6 @@ async fn setting_i64(state: &AppState, key: &str, fallback: i64) -> AppResult<i6
 fn monitor_track(
     summary: &MonitorSummary,
     checks_by_monitor: &HashMap<String, Vec<CheckSummary>>,
-    uptime_by_monitor: &HashMap<String, (i64, i64)>,
 ) -> MonitorTrack {
     let segment_details = checks_by_monitor
         .get(&summary.0)
@@ -261,10 +238,11 @@ fn monitor_track(
             message: item.5.clone(),
         })
         .collect::<Vec<_>>();
-    let (total, up) = uptime_by_monitor
-        .get(&summary.0)
-        .copied()
-        .unwrap_or_default();
+    let total = segment_details.len();
+    let up = segment_details
+        .iter()
+        .filter(|item| item.status.as_str() == "up")
+        .count();
     MonitorTrack {
         id: summary.0.clone(),
         monitor_type: summary.2.clone(),
