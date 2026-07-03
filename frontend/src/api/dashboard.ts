@@ -3,7 +3,7 @@ import { api } from './client'
 
 export interface DashboardPayload {
   spaces: DashboardSpace[]
-  groups: DashboardGroup[]
+  groups?: DashboardGroup[]
   refresh_interval_sec: number
 }
 

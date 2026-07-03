@@ -15,7 +15,7 @@ export const useDashboardStore = defineStore('dashboard', () => {
     try {
       const payload = await dashboardApi.get()
       spaces.value = payload.spaces
-      groups.value = payload.groups
+      groups.value = payload.groups ?? payload.spaces.flatMap((space) => space.groups)
       const nextInterval = Math.max(5, Math.min(3600, payload.refresh_interval_sec || 30))
       const intervalChanged = refreshIntervalSec.value !== nextInterval
       refreshIntervalSec.value = nextInterval

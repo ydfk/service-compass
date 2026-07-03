@@ -280,7 +280,8 @@ async fn service_can_be_created_without_group_and_with_monitor() {
     assert_eq!(dashboard.status(), StatusCode::OK);
     let body = to_bytes(dashboard.into_body(), 16_384).await.unwrap();
     let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    let tracks = &payload["groups"][0]["services"][0]["monitor_tracks"];
+    assert!(payload.get("groups").is_none());
+    let tracks = &payload["spaces"][0]["groups"][0]["services"][0]["monitor_tracks"];
     assert_eq!(tracks.as_array().map(Vec::len), Some(2));
 }
 

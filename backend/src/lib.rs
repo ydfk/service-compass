@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use axum::{Router, middleware};
 use state::AppState;
 use tower_http::{
+    compression::CompressionLayer,
     services::{ServeDir, ServeFile},
     trace::TraceLayer,
 };
@@ -41,6 +42,7 @@ pub fn app(state: AppState, static_dir: &Path) -> Router {
         .merge(public_content)
         .merge(protected)
         .fallback_service(static_files)
+        .layer(CompressionLayer::new())
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
