@@ -40,7 +40,7 @@ pub async fn create(state: &AppState, filename_prefix: &str) -> AppResult<Export
     let config = (*state.config).clone();
     let filename = format!(
         "{filename_prefix}-{}.zip",
-        Utc::now().format("%Y%m%d-%H%M%S")
+        crate::time::filename_timestamp()
     );
     let bytes = tokio::task::spawn_blocking(move || build_zip(&config))
         .await

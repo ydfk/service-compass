@@ -2,6 +2,7 @@
 import { NPopover } from 'naive-ui'
 import { computed } from 'vue'
 import type { Status, StatusPoint } from '../types'
+import { formatDateTime } from '../utils/time'
 
 const props = defineProps<{
   points?: StatusPoint[]
@@ -24,7 +25,7 @@ function statusText(status: Status) {
 
 function formatTime(value?: string | null) {
   if (!value) return '等待首次检查'
-  return new Date(value).toLocaleString()
+  return formatDateTime(value)
 }
 
 function detail(point: StatusPoint) {

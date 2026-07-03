@@ -15,6 +15,7 @@ import { onMounted, reactive, ref } from 'vue'
 import { api } from '../api/client'
 import { settingsApi } from '../api/settings'
 import { useAuthStore } from '../stores/auth'
+import { setAppTimeZone } from '../utils/time'
 
 const retentionDays = ref(30)
 const logRetentionDays = ref(30)
@@ -23,6 +24,7 @@ const certExpiryWarningDays = ref(30)
 const notificationCooldownSec = ref(300)
 const dashboardRefreshIntervalSec = ref(30)
 const anonymousAccessCidrs = ref('')
+const serverTimeZone = ref('UTC')
 const credentials = reactive({ current_password: '', username: '', new_password: '' })
 const message = useMessage()
 const auth = useAuthStore()
@@ -56,6 +58,8 @@ onMounted(async () => {
   notificationCooldownSec.value = settings.notification_cooldown_sec
   dashboardRefreshIntervalSec.value = settings.dashboard_refresh_interval_sec
   anonymousAccessCidrs.value = settings.anonymous_access_cidrs
+  serverTimeZone.value = settings.timezone || 'UTC'
+  setAppTimeZone(settings.timezone)
   credentials.username = auth.username || (await api<{ username: string }>('/api/auth/me')).username
 })
 </script>
@@ -73,6 +77,10 @@ onMounted(async () => {
       <NFormItem label="证书到期提醒提前天数"><NInputNumber v-model:value="certExpiryWarningDays" :min="1" :max="365" /></NFormItem>
       <NFormItem label="通知冷却时间（秒）"><NInputNumber v-model:value="notificationCooldownSec" :min="0" :max="86400" /></NFormItem>
       <NFormItem label="首页自动刷新间隔（秒）"><NInputNumber v-model:value="dashboardRefreshIntervalSec" :min="5" :max="3600" /></NFormItem>
+      <NFormItem label="服务端时区">
+        <NInput :value="serverTimeZone" readonly />
+        <template #feedback>来自容器环境变量 TZ，例如 Asia/Shanghai。页面展示时间会优先使用该时区。</template>
+      </NFormItem>
       <NFormItem label="允许匿名访问的内网网段">
         <NInput
           v-model:value="anonymousAccessCidrs"

@@ -4,12 +4,11 @@ pub mod synology_chat;
 pub mod webhook;
 
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, Local};
 use serde::Serialize;
 use serde_json::Value;
 use std::{error::Error, fmt};
 
-use crate::models::notification::NotificationEvent;
+use crate::{models::notification::NotificationEvent, time};
 
 #[derive(Clone, Debug, Serialize)]
 pub struct SendResult {
@@ -191,13 +190,7 @@ fn detail_text(event: &NotificationEvent) -> String {
 }
 
 fn format_checked_at(value: &str) -> String {
-    DateTime::parse_from_rfc3339(value)
-        .map(|time| {
-            time.with_timezone(&Local)
-                .format("%Y-%m-%d %H:%M:%S%.3f")
-                .to_string()
-        })
-        .unwrap_or_else(|_| value.to_owned())
+    time::format_rfc3339_for_display(value)
 }
 
 #[cfg(test)]

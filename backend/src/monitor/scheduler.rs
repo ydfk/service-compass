@@ -10,12 +10,17 @@ pub fn start(state: AppState) {
         let semaphore = Arc::new(Semaphore::new(20));
         let mut ticker = tokio::time::interval(Duration::from_secs(1));
         let mut last_cleanup = Utc::now() - ChronoDuration::hours(1);
+        let mut last_reclaim = Utc::now() - ChronoDuration::days(1);
         loop {
             ticker.tick().await;
             dispatch_due(&state, Arc::clone(&semaphore)).await;
             if Utc::now() - last_cleanup >= ChronoDuration::hours(1) {
-                cleanup_history(&state).await;
+                let reclaim_space = Utc::now() - last_reclaim >= ChronoDuration::days(1);
+                cleanup_history(&state, reclaim_space).await;
                 last_cleanup = Utc::now();
+                if reclaim_space {
+                    last_reclaim = Utc::now();
+                }
             }
         }
     });
@@ -80,8 +85,8 @@ pub async fn run(state: &AppState, monitor: &MonitorRow) -> monitor::CheckResult
     result
 }
 
-async fn cleanup_history(state: &AppState) {
-    match monitor::history::cleanup(state, false).await {
+async fn cleanup_history(state: &AppState, reclaim_space: bool) {
+    match monitor::history::cleanup(state, reclaim_space).await {
         Ok(deleted) if deleted > 0 => tracing::info!(deleted, "监控历史清理完成"),
         Ok(_) => {}
         Err(error) => tracing::warn!(?error, "清理监控历史失败"),

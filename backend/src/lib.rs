@@ -13,6 +13,7 @@ pub mod monitor;
 pub mod notify;
 pub mod routes;
 pub mod state;
+pub mod time;
 
 use std::path::{Path, PathBuf};
 

@@ -66,7 +66,8 @@ async fn get_settings(State(state): State<AppState>) -> AppResult<Json<serde_jso
         "cert_expiry_warning_days": cert_expiry_warning_days,
         "notification_cooldown_sec": notification_cooldown_sec,
         "dashboard_refresh_interval_sec": dashboard_refresh_interval_sec,
-        "anonymous_access_cidrs": anonymous_access_cidrs
+        "anonymous_access_cidrs": anonymous_access_cidrs,
+        "timezone": crate::time::configured_timezone()
     })))
 }
 
@@ -147,7 +148,8 @@ async fn update_settings(
         "cert_expiry_warning_days": input.cert_expiry_warning_days,
         "notification_cooldown_sec": input.notification_cooldown_sec,
         "dashboard_refresh_interval_sec": input.dashboard_refresh_interval_sec,
-        "anonymous_access_cidrs": input.anonymous_access_cidrs
+        "anonymous_access_cidrs": input.anonymous_access_cidrs,
+        "timezone": crate::time::configured_timezone()
     })))
 }
 

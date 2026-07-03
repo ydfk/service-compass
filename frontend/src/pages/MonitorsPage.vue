@@ -41,6 +41,7 @@ import type {
   StatusPoint,
 } from '../types'
 import { monitorToInput } from '../utils/serviceForms'
+import { formatDateTime, formatTimeOnly } from '../utils/time'
 
 const monitors = ref<Monitor[]>([])
 const services = ref<Service[]>([])
@@ -170,8 +171,7 @@ const columns: DataTableColumns<Monitor> = [
   {
     title: '上次检查',
     key: 'last_checked_at',
-    render: (row) =>
-      row.last_checked_at ? new Date(row.last_checked_at).toLocaleString() : '等待首次检查',
+    render: (row) => (row.last_checked_at ? formatDateTime(row.last_checked_at) : '等待首次检查'),
   },
   {
     title: '操作',
@@ -190,7 +190,7 @@ const columns: DataTableColumns<Monitor> = [
 ]
 
 const checkColumns: DataTableColumns<MonitorCheck> = [
-  { title: '时间', key: 'checked_at', render: (row) => new Date(row.checked_at).toLocaleString() },
+  { title: '时间', key: 'checked_at', render: (row) => formatDateTime(row.checked_at) },
   { title: '状态', key: 'status', render: (row) => h(StatusBadge, { status: row.status }) },
   {
     title: '延迟',
@@ -301,7 +301,7 @@ function recentLog(monitor: Monitor) {
     .slice(0, 3)
     .map(
       (item) =>
-        `${new Date(item.checked_at).toLocaleTimeString()} ${item.status}${item.error_message ? ` · ${item.error_message}` : ''}`,
+        `${formatTimeOnly(item.checked_at)} ${item.status}${item.error_message ? ` · ${item.error_message}` : ''}`,
     )
     .join(' / ')
 }
@@ -601,7 +601,7 @@ onMounted(load)
         <NDescriptions :column="2" size="small" label-placement="left" class="monitor-meta">
           <NDescriptionsItem label="类型">{{ monitorTypeLabel(selectedMonitor.monitor_type) }}</NDescriptionsItem>
           <NDescriptionsItem label="目标">{{ monitorTarget(selectedMonitor) }}</NDescriptionsItem>
-          <NDescriptionsItem label="上次检查">{{ selectedMonitor.last_checked_at ? new Date(selectedMonitor.last_checked_at).toLocaleString() : '等待首次检查' }}</NDescriptionsItem>
+          <NDescriptionsItem label="上次检查">{{ selectedMonitor.last_checked_at ? formatDateTime(selectedMonitor.last_checked_at) : '等待首次检查' }}</NDescriptionsItem>
           <NDescriptionsItem label="最近错误">{{ selectedMonitor.last_error || '—' }}</NDescriptionsItem>
         </NDescriptions>
       </section>

@@ -4,7 +4,6 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use chrono::Utc;
 use zip::ZipArchive;
 
 use crate::{
@@ -27,7 +26,7 @@ pub fn apply_pending_restore(config: &Config) -> anyhow::Result<()> {
 
     let backup_dir = restore_backup_dir(config).join(format!(
         "restore-before-{}",
-        Utc::now().format("%Y%m%d-%H%M%S")
+        crate::time::filename_timestamp()
     ));
     fs::create_dir_all(&backup_dir)?;
     backup_existing(config, &backup_dir)?;

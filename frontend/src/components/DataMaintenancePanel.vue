@@ -19,6 +19,7 @@ import {
 import { onMounted, reactive, ref, shallowRef } from 'vue'
 import { maintenanceApi, type BackupConfig } from '../api/maintenance'
 import type { BackupRun } from '../types'
+import { formatDateTime } from '../utils/time'
 
 const backup = reactive<BackupConfig>({
   enabled: false,
@@ -65,9 +66,9 @@ const runColumns: DataTableColumns<BackupRun> = [
     render: (row) => row.filename || '—',
   },
   {
-    title: '时间（本地）',
+    title: '时间',
     key: 'started_at',
-    render: (row) => new Date(row.started_at).toLocaleString(),
+    render: (row) => formatDateTime(row.started_at),
   },
   {
     title: '耗时',

@@ -16,6 +16,7 @@ axum = { version = "0.8", features = ["multipart"] }
 base64 = "0.22"
 bollard = { version = "0.21", features = ["ssl"] }
 chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
 http = "1"
 hickory-resolver = "0.26"
 hex = "0.4"

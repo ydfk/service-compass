@@ -8,6 +8,7 @@ export interface SettingsPayload {
   notification_cooldown_sec: number
   dashboard_refresh_interval_sec: number
   anonymous_access_cidrs: string
+  timezone?: string
 }
 
 export const settingsApi = {

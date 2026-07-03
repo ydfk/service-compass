@@ -24,6 +24,7 @@ import { computed, h, onMounted, reactive, ref } from 'vue'
 import { notificationsApi, type NotificationChannelInput } from '../api/notifications'
 import { servicesApi } from '../api/services'
 import type { NotificationChannel, NotificationDelivery, Service } from '../types'
+import { formatDateTime } from '../utils/time'
 
 interface ChannelSecrets {
   server_url: string
@@ -118,7 +119,7 @@ const deliveryColumns: DataTableColumns<NotificationDelivery> = [
     ellipsis: { tooltip: true },
     render: deliverySummary,
   },
-  { title: '时间（本地）', key: 'delivered_at', render: (row) => formatTime(row.delivered_at) },
+  { title: '时间', key: 'delivered_at', render: (row) => formatTime(row.delivered_at) },
   {
     title: '操作',
     key: 'actions',
@@ -321,7 +322,7 @@ function deliverySummary(row: NotificationDelivery) {
 }
 
 function formatTime(value: string) {
-  return new Date(value).toLocaleString()
+  return formatDateTime(value)
 }
 
 function openDelivery(row: NotificationDelivery) {
@@ -512,8 +513,8 @@ onMounted(load)
         <NDescriptionsItem label="请求方法">{{ selectedDelivery.request_method || '—' }}</NDescriptionsItem>
         <NDescriptionsItem label="响应状态">{{ selectedDelivery.response_status_code ?? '—' }}</NDescriptionsItem>
         <NDescriptionsItem label="请求地址" :span="2">{{ selectedDelivery.request_url || '—' }}</NDescriptionsItem>
-        <NDescriptionsItem label="本地时间" :span="2">{{ formatTime(selectedDelivery.delivered_at) }}</NDescriptionsItem>
-        <NDescriptionsItem label="原始时间 / UTC RFC3339" :span="2">{{ selectedDelivery.delivered_at }}</NDescriptionsItem>
+        <NDescriptionsItem label="展示时间" :span="2">{{ formatTime(selectedDelivery.delivered_at) }}</NDescriptionsItem>
+        <NDescriptionsItem label="原始 RFC3339" :span="2">{{ selectedDelivery.delivered_at }}</NDescriptionsItem>
       </NDescriptions>
       <div class="detail-block">
         <strong>请求内容</strong>

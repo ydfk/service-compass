@@ -12,7 +12,7 @@ pub mod version;
 
 use axum::{Json, Router, routing::get};
 
-use crate::{auth, state::AppState};
+use crate::{auth, state::AppState, time};
 
 pub fn public() -> Router<AppState> {
     Router::new()
@@ -53,6 +53,7 @@ async fn health() -> Json<serde_json::Value> {
     Json(serde_json::json!({
         "status": "ok",
         "app": "ServiceCompass",
-        "version": version::current_version()
+        "version": version::current_version(),
+        "timezone": time::configured_timezone()
     }))
 }

@@ -6,8 +6,10 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
-use chrono::{Duration, NaiveDate, Utc};
+use chrono::{Duration, NaiveDate};
 use serde::Serialize;
+
+use crate::time;
 
 const MAX_LOGS: usize = 1_000;
 static LOGS: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
@@ -88,7 +90,7 @@ pub fn init(log_dir: &Path, retention_days: i64) -> io::Result<()> {
         dir: log_dir.to_path_buf(),
         retention_days: retention_days.max(1),
     }));
-    let _ = LAST_CLEANUP.set(Mutex::new(Utc::now().date_naive()));
+    let _ = LAST_CLEANUP.set(Mutex::new(time::configured_date()));
     Ok(())
 }
 
@@ -111,7 +113,7 @@ fn append_file(line: &str) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
-    let date = Utc::now().date_naive();
+    let date = time::configured_date();
     let path = config
         .dir
         .join(format!("service-compass-{}.log", date.format("%Y-%m-%d")));
@@ -130,7 +132,7 @@ fn append_file(line: &str) {
 }
 
 fn cleanup_files(log_dir: &Path, retention_days: i64) -> io::Result<()> {
-    let cutoff = Utc::now().date_naive() - Duration::days(retention_days);
+    let cutoff = time::configured_date() - Duration::days(retention_days);
     for entry in fs::read_dir(log_dir)? {
         let entry = entry?;
         let path = entry.path();

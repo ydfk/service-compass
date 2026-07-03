@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use axum::http::StatusCode;
-use chrono::{Local, Utc};
+use chrono::Utc;
 use reqwest::{Client, Method};
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
@@ -12,6 +12,7 @@ use crate::{
     error::{AppError, AppResult},
     maintenance::{archive, oss},
     state::AppState,
+    time,
 };
 
 #[derive(Clone, FromRow)]
@@ -676,7 +677,7 @@ async fn setting_i64(state: &AppState, key: &str, fallback: i64) -> AppResult<i6
 }
 
 fn time_reached(config: &BackupConfigRow) -> bool {
-    let now = Local::now();
+    let now = time::now_in_configured_timezone();
     if config.schedule_time != now.format("%H:%M").to_string() {
         return false;
     }
@@ -684,8 +685,8 @@ fn time_reached(config: &BackupConfigRow) -> bool {
     !config
         .last_run_at
         .as_deref()
-        .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
-        .map(|value| value.with_timezone(&Local).format("%Y-%m-%d").to_string() == today)
+        .and_then(time::rfc3339_date_in_configured_timezone)
+        .map(|value| value == today)
         .unwrap_or(false)
 }
 
