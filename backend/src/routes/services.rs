@@ -316,6 +316,9 @@ fn monitor_matches_open_url(monitor: &MonitorRow, url: &Url, source_mode: &str) 
     if monitor.target_url_mode == source_mode {
         return true;
     }
+    if matches!(monitor.target_url_mode.as_str(), "local" | "public") {
+        return true;
+    }
     monitor
         .target_url
         .as_deref()
