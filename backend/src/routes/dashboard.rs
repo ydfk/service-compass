@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, time::Instant};
 
 use axum::{
     Json, Router,
@@ -54,7 +54,7 @@ struct MonitorTrack {
     last_latency_ms: Option<i64>,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct TrackSegment {
     status: String,
     checked_at: String,
@@ -71,15 +71,7 @@ type MonitorSummary = (
     Option<String>,
     Option<i64>,
     Option<String>,
-);
-
-type CheckSummary = (
     String,
-    String,
-    String,
-    Option<i64>,
-    Option<i64>,
-    Option<String>,
 );
 
 #[derive(Deserialize)]
@@ -100,6 +92,7 @@ pub fn router() -> Router<AppState> {
 }
 
 async fn dashboard(State(state): State<AppState>) -> AppResult<Json<serde_json::Value>> {
+    let started_at = Instant::now();
     let spaces = sqlx::query_as::<_, Space>("SELECT * FROM spaces ORDER BY sort_order, name")
         .fetch_all(&state.pool)
         .await?;
@@ -112,29 +105,14 @@ async fn dashboard(State(state): State<AppState>) -> AppResult<Json<serde_json::
     .fetch_all(&state.pool)
     .await?;
     let monitors: Vec<MonitorSummary> = sqlx::query_as(
-        "SELECT m.id, m.service_id, m.monitor_type, s.current_status, s.last_checked_at, s.last_latency_ms, s.last_error \
+        "SELECT m.id, m.service_id, m.monitor_type, s.current_status, s.last_checked_at, s.last_latency_ms, s.last_error, s.recent_checks_json \
          FROM monitor_states s JOIN monitors m ON m.id = s.monitor_id \
          WHERE m.service_id IS NOT NULL AND m.enabled = 1 AND m.monitor_type <> 'cert'",
     )
     .fetch_all(&state.pool)
     .await?;
-    let checks: Vec<CheckSummary> = sqlx::query_as(
-        "WITH active_monitors AS ( \
-            SELECT id FROM monitors WHERE service_id IS NOT NULL AND enabled = 1 AND monitor_type <> 'cert' \
-         ) \
-         SELECT c.monitor_id, c.status, c.checked_at, c.latency_ms, c.status_code, c.error_message \
-         FROM active_monitors m \
-         JOIN monitor_checks c ON c.monitor_id = m.id \
-         WHERE c.id IN ( \
-            SELECT id FROM monitor_checks WHERE monitor_id = m.id ORDER BY checked_at DESC, id DESC LIMIT 30 \
-         ) \
-         ORDER BY c.monitor_id, c.checked_at",
-    )
-    .fetch_all(&state.pool)
-    .await?;
     let refresh_interval_sec = setting_i64(&state, "dashboard_refresh_interval_sec", 30).await?;
     let monitors_by_service = monitors_by_service(&monitors);
-    let checks_by_monitor = checks_by_monitor(checks);
 
     let groups = groups
         .into_iter()
@@ -143,7 +121,7 @@ async fn dashboard(State(state): State<AppState>) -> AppResult<Json<serde_json::
                 .iter()
                 .filter(|service| service.group_id == group.id)
                 .cloned()
-                .map(|service| dashboard_service(service, &monitors_by_service, &checks_by_monitor))
+                .map(|service| dashboard_service(service, &monitors_by_service))
                 .collect(),
             group,
         })
@@ -159,6 +137,17 @@ async fn dashboard(State(state): State<AppState>) -> AppResult<Json<serde_json::
             space,
         })
         .collect::<Vec<_>>();
+    let elapsed_ms = started_at.elapsed().as_millis();
+    if elapsed_ms > 500 {
+        tracing::warn!(
+            elapsed_ms,
+            spaces = spaces.len(),
+            groups = groups.len(),
+            services = services.len(),
+            monitors = monitors.len(),
+            "首页 dashboard 接口响应较慢"
+        );
+    }
     Ok(Json(serde_json::json!({
         "spaces": spaces,
         "refresh_interval_sec": refresh_interval_sec
@@ -168,7 +157,6 @@ async fn dashboard(State(state): State<AppState>) -> AppResult<Json<serde_json::
 fn dashboard_service(
     service: Service,
     monitors_by_service: &HashMap<String, Vec<MonitorSummary>>,
-    checks_by_monitor: &HashMap<String, Vec<CheckSummary>>,
 ) -> DashboardService {
     let related = monitors_by_service
         .get(&service.id)
@@ -178,10 +166,7 @@ fn dashboard_service(
         .into_iter()
         .find(|candidate| related.iter().any(|item| item.3 == *candidate))
         .unwrap_or("unknown");
-    let monitor_tracks = related
-        .iter()
-        .map(|item| monitor_track(item, checks_by_monitor))
-        .collect();
+    let monitor_tracks = related.iter().map(monitor_track).collect();
     DashboardService {
         icon_url: service.icon_value.clone(),
         service,
@@ -203,14 +188,6 @@ fn monitors_by_service(monitors: &[MonitorSummary]) -> HashMap<String, Vec<Monit
     by_service
 }
 
-fn checks_by_monitor(checks: Vec<CheckSummary>) -> HashMap<String, Vec<CheckSummary>> {
-    let mut by_monitor: HashMap<String, Vec<CheckSummary>> = HashMap::new();
-    for check in checks {
-        by_monitor.entry(check.0.clone()).or_default().push(check);
-    }
-    by_monitor
-}
-
 async fn setting_i64(state: &AppState, key: &str, fallback: i64) -> AppResult<i64> {
     let value: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key = ?")
         .bind(key)
@@ -221,23 +198,20 @@ async fn setting_i64(state: &AppState, key: &str, fallback: i64) -> AppResult<i6
         .unwrap_or(fallback))
 }
 
-fn monitor_track(
-    summary: &MonitorSummary,
-    checks_by_monitor: &HashMap<String, Vec<CheckSummary>>,
-) -> MonitorTrack {
-    let segment_details = checks_by_monitor
-        .get(&summary.0)
-        .map(Vec::as_slice)
-        .unwrap_or_default()
-        .iter()
-        .map(|item| TrackSegment {
-            status: item.1.clone(),
-            checked_at: item.2.clone(),
-            latency_ms: item.3,
-            status_code: item.4,
-            message: item.5.clone(),
-        })
-        .collect::<Vec<_>>();
+fn monitor_track(summary: &MonitorSummary) -> MonitorTrack {
+    let mut segment_details =
+        serde_json::from_str::<Vec<TrackSegment>>(&summary.7).unwrap_or_default();
+    if segment_details.is_empty()
+        && let Some(checked_at) = &summary.4
+    {
+        segment_details.push(TrackSegment {
+            status: summary.3.clone(),
+            checked_at: checked_at.clone(),
+            latency_ms: summary.5,
+            status_code: None,
+            message: summary.6.clone(),
+        });
+    }
     let total = segment_details.len();
     let up = segment_details
         .iter()
