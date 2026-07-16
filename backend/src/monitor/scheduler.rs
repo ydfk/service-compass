@@ -57,6 +57,14 @@ async fn dispatch_due(state: &AppState, semaphore: Arc<Semaphore>) {
                 return;
             };
             let result = run(&state, &monitor).await;
+            if result.internal_error {
+                tracing::warn!(
+                    monitor_id = %monitor.id,
+                    error = result.error_message.as_deref().unwrap_or("内部检查错误"),
+                    "监控检查因内部错误跳过状态更新"
+                );
+                return;
+            }
             if let Err(error) = monitor::status::persist(&state, &monitor, &result).await {
                 tracing::error!(monitor_id = %monitor.id, ?error, "保存检查结果失败");
             }

@@ -16,6 +16,8 @@ pub struct CheckResult {
     pub status_code: Option<i64>,
     pub error_message: Option<String>,
     pub extra_json: Option<String>,
+    #[serde(skip)]
+    pub internal_error: bool,
 }
 
 impl CheckResult {
@@ -26,6 +28,18 @@ impl CheckResult {
             status_code: None,
             error_message: Some(message.into()),
             extra_json: None,
+            internal_error: false,
+        }
+    }
+
+    pub fn internal(message: impl Into<String>) -> Self {
+        Self {
+            status: "unknown".into(),
+            latency_ms: None,
+            status_code: None,
+            error_message: Some(message.into()),
+            extra_json: None,
+            internal_error: true,
         }
     }
 }

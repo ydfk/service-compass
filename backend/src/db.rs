@@ -1,9 +1,12 @@
-use std::path::Path;
+use std::{path::Path, time::Duration};
 
 use anyhow::Result;
 use chrono::Utc;
 use sha2::{Digest, Sha384};
-use sqlx::{SqlitePool, sqlite::SqliteConnectOptions};
+use sqlx::{
+    SqlitePool,
+    sqlite::{SqliteConnectOptions, SqliteJournalMode},
+};
 
 use crate::auth;
 
@@ -15,7 +18,9 @@ pub async fn connect(database_url: &str) -> Result<SqlitePool> {
     let options = database_url
         .parse::<SqliteConnectOptions>()?
         .create_if_missing(true)
-        .foreign_keys(true);
+        .foreign_keys(true)
+        .journal_mode(SqliteJournalMode::Wal)
+        .busy_timeout(Duration::from_secs(10));
     let pool = SqlitePool::connect_with(options).await?;
     protect_service_preferred_url_migration(&pool).await?;
     sqlx::migrate!().run(&pool).await?;
@@ -86,7 +91,8 @@ pub async fn test_pool() -> SqlitePool {
     let options = SqliteConnectOptions::new()
         .filename(":memory:")
         .create_if_missing(true)
-        .foreign_keys(true);
+        .foreign_keys(true)
+        .busy_timeout(Duration::from_secs(10));
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(1)
         .connect_with(options)
@@ -159,4 +165,32 @@ async fn migration_applied(pool: &SqlitePool, version: i64) -> Result<bool> {
             .fetch_one(pool)
             .await?;
     Ok(exists)
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::tempdir;
+
+    use super::connect;
+
+    #[tokio::test]
+    async fn file_database_uses_wal_and_busy_timeout() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("service-compass.db");
+        let database_url = format!("sqlite:{}", path.to_string_lossy().replace('\\', "/"));
+        let pool = connect(&database_url).await.unwrap();
+
+        let journal_mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let busy_timeout: i64 = sqlx::query_scalar("PRAGMA busy_timeout")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+        assert_eq!(journal_mode, "wal");
+        assert_eq!(busy_timeout, 10_000);
+        pool.close().await;
+    }
 }

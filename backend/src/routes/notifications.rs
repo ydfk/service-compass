@@ -130,10 +130,10 @@ async fn test_channel(
             result
         }
         Err(error) => {
-            let message = error.to_string();
+            let message = notify::redact_sensitive_text(&error.to_string());
             let result = notify::failure_result(&error).unwrap_or_else(notify::SendResult::empty);
             record_test_delivery(&state, &channel, &result, Some(&message)).await;
-            return Err(AppError::Internal(error));
+            return Err(AppError::External(message));
         }
     };
     tracing::info!(channel_id = %id, status_code = result.status_code, "通知通道测试完成");
@@ -179,7 +179,7 @@ async fn record_test_delivery(
     .bind((!result.request_payload.is_empty()).then_some(&result.request_payload))
     .bind((result.status_code > 0).then_some(i64::from(result.status_code)))
     .bind((!result.response_summary.is_empty()).then_some(&result.response_summary))
-    .bind(error_message)
+    .bind(error_message.map(notify::redact_sensitive_text))
     .bind(Utc::now().to_rfc3339())
     .execute(&state.pool)
     .await;

@@ -12,6 +12,9 @@ pub async fn check(state: &AppState, monitor: &MonitorRow) -> CheckResult {
         last = match check_once(state, monitor).await {
             Ok(result) => result,
             Err(error) => {
+                if error.downcast_ref::<sqlx::Error>().is_some() {
+                    return CheckResult::internal("HTTP 检查读取本地配置失败");
+                }
                 tracing::warn!(
                     monitor_id = %monitor.id,
                     attempt = attempt + 1,
@@ -19,7 +22,7 @@ pub async fn check(state: &AppState, monitor: &MonitorRow) -> CheckResult {
                     ?error,
                     "HTTP 监控请求失败"
                 );
-                CheckResult::down(error.to_string())
+                CheckResult::down(request_error_message(&error))
             }
         };
         if last.status == "up" || attempt + 1 == attempts {
@@ -101,7 +104,30 @@ async fn check_once(state: &AppState, monitor: &MonitorRow) -> Result<CheckResul
         status_code: Some(status_code),
         error_message: None,
         extra_json: None,
+        internal_error: false,
     })
+}
+
+fn request_error_message(error: &anyhow::Error) -> String {
+    if error.chain().any(|cause| {
+        let message = cause.to_string();
+        message.contains("Temporary failure in name resolution")
+            || message.contains("failed to lookup address information")
+    }) {
+        return "HTTP 域名解析失败".into();
+    }
+    if let Some(error) = error.downcast_ref::<reqwest::Error>() {
+        if error.is_timeout() {
+            return "HTTP 请求超时".into();
+        }
+        if error.is_connect() {
+            return "HTTP 连接失败".into();
+        }
+        if error.is_decode() {
+            return "HTTP 响应解析失败".into();
+        }
+    }
+    error.to_string()
 }
 
 fn secret_text(state: &AppState, secret: Option<&str>) -> Result<Option<String>> {

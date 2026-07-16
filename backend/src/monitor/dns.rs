@@ -5,6 +5,26 @@ use hickory_resolver::{TokioResolver, net::runtime::TokioRuntimeProvider, proto:
 use crate::{models::monitor::MonitorRow, monitor::CheckResult};
 
 pub async fn check(monitor: &MonitorRow) -> CheckResult {
+    let attempts = monitor.retries.max(0) + 1;
+    let mut last = CheckResult::down("检查未执行");
+    for attempt in 0..attempts {
+        last = check_once(monitor).await;
+        if last.status != "down" || attempt + 1 == attempts {
+            return last;
+        }
+        tracing::warn!(
+            monitor_id = %monitor.id,
+            attempt = attempt + 1,
+            attempts,
+            error = last.error_message.as_deref().unwrap_or("DNS 检查失败"),
+            "DNS 检查失败，等待重试"
+        );
+        tokio::time::sleep(Duration::from_secs(monitor.retry_interval_sec.max(0) as u64)).await;
+    }
+    last
+}
+
+async fn check_once(monitor: &MonitorRow) -> CheckResult {
     match tokio::time::timeout(
         Duration::from_secs(monitor.timeout_sec.max(1) as u64),
         check_inner(monitor),
@@ -58,5 +78,6 @@ async fn check_inner(monitor: &MonitorRow) -> anyhow::Result<CheckResult> {
             })
             .to_string(),
         ),
+        internal_error: false,
     })
 }

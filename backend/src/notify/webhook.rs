@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use crate::{
     models::notification::NotificationEvent,
-    notify::{SendResult, required, response_result, status_message},
+    notify::{SendResult, redact_sensitive_text, required, response_result, status_message},
 };
 
 pub async fn send(
@@ -30,7 +30,11 @@ pub async fn send(
             );
         }
     }
-    tracing::info!(url, method = %method, "请求 Webhook 接口");
+    tracing::info!(
+        url = %redact_sensitive_text(url),
+        method = %method,
+        "请求 Webhook 接口"
+    );
     let payload = serde_json::json!({
         "app": "ServiceCompass",
         "event": event.event_type,
@@ -52,5 +56,11 @@ pub async fn send(
         .json(&payload)
         .send()
         .await?;
-    response_result(response, method.to_string(), url, payload.to_string()).await
+    response_result(
+        response,
+        method.to_string(),
+        redact_sensitive_text(url),
+        payload.to_string(),
+    )
+    .await
 }

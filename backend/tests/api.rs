@@ -174,6 +174,28 @@ async fn settings_reject_invalid_anonymous_networks() {
 }
 
 #[tokio::test]
+async fn settings_include_notification_noise_controls() {
+    let app = test_app().await;
+    let token = login_token(&app).await;
+
+    let response = app
+        .oneshot(
+            Request::get("/api/settings")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 4096).await.unwrap();
+    let settings: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(settings["notification_failure_threshold"], 2);
+    assert_eq!(settings["notification_group_burst_limit"], 3);
+    assert_eq!(settings["notification_group_burst_window_sec"], 120);
+}
+
+#[tokio::test]
 async fn settings_cleanup_caps_monitor_checks_per_monitor() {
     let state = test_state().await;
     let app = app(state.clone(), Path::new("missing"));

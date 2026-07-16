@@ -75,10 +75,15 @@ pub async fn persist(
     .bind(recent_checks_json)
     .execute(&state.pool)
     .await?;
-    crate::notify::dispatcher::dispatch(state, monitor, &previous_status, result, &now_text).await;
-    if let Err(error) = crate::monitor::history::trim_monitor(state, &monitor.id).await {
-        tracing::warn!(monitor_id = %monitor.id, ?error, "按监控精简检查记录失败");
-    }
+    crate::notify::dispatcher::dispatch(
+        state,
+        monitor,
+        &previous_status,
+        failures,
+        result,
+        &now_text,
+    )
+    .await;
     tracing::info!(
         monitor_id = %monitor.id,
         previous_status,

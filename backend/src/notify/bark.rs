@@ -27,7 +27,7 @@ pub async fn send(
     });
     tracing::info!(server, "请求 Bark 接口");
     let response = client.post(&request_url).json(&payload).send().await?;
-    response_result(response, "POST", request_url, payload.to_string()).await
+    response_result(response, "POST", server, payload.to_string()).await
 }
 
 fn status_label(status: &str) -> &'static str {

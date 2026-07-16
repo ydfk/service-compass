@@ -1,11 +1,11 @@
-use chrono::{Duration, Utc};
+use chrono::Utc;
 use sqlx::FromRow;
 use uuid::Uuid;
 
 use crate::{
     models::{monitor::MonitorRow, notification::NotificationEvent},
     monitor::CheckResult,
-    notify::{self, SendResult},
+    notify::{self, SendResult, policy},
     state::AppState,
 };
 
@@ -24,10 +24,17 @@ pub async fn dispatch(
     state: &AppState,
     monitor: &MonitorRow,
     previous: &str,
+    consecutive_failures: i64,
     result: &CheckResult,
     checked_at: &str,
 ) {
-    let Some(event_type) = transition(previous, &result.status) else {
+    let failure_threshold = policy::setting_i64(state, "notification_failure_threshold", 2).await;
+    let Some(event_type) = policy::event_type(
+        previous,
+        &result.status,
+        consecutive_failures,
+        failure_threshold,
+    ) else {
         return;
     };
     let targets = sqlx::query_as::<_, DeliveryTarget>(
@@ -44,63 +51,59 @@ pub async fn dispatch(
         return;
     };
     if targets.is_empty() {
-        record_delivery(
-            state,
-            monitor,
-            None,
-            event_type,
-            None,
-            Some("没有可用通知通道或通知规则".into()),
-        )
-        .await;
         return;
     }
-    let service = load_service(state, monitor).await;
-    let event = NotificationEvent {
-        event_type: event_type.into(),
-        monitor_id: monitor.id.clone(),
-        monitor_name: monitor.name.clone(),
-        check_label: check_label(monitor).into(),
-        service_name: service.as_ref().map(|item| item.0.clone()),
-        space_name: service.as_ref().and_then(|item| item.1.clone()),
-        group_name: service.as_ref().and_then(|item| item.2.clone()),
-        status: result.status.clone(),
-        message: result
-            .error_message
-            .clone()
-            .unwrap_or_else(|| default_message(&result.status)),
-        target: monitor
-            .target_url
-            .clone()
-            .or_else(|| monitor.domain.clone()),
-        latency_ms: result.latency_ms,
-        status_code: result.status_code,
-        checked_at: checked_at.into(),
-    };
     let client = reqwest::Client::new();
+    let mut event = None;
+    let group_burst_settings = if event_type == "monitor_down" {
+        Some((
+            policy::setting_i64(state, "notification_group_burst_limit", 3).await,
+            policy::setting_i64(state, "notification_group_burst_window_sec", 120).await,
+        ))
+    } else {
+        None
+    };
     for target in targets {
-        if !enabled_for(&target, event_type) {
-            record_delivery(
-                state,
-                monitor,
-                Some(&target),
-                event_type,
-                None,
-                Some("当前事件类型未启用通知".into()),
-            )
-            .await;
+        if event_type == "monitor_recovery"
+            && !policy::should_send_recovery(state, &monitor.id, &target.channel_id, previous).await
+        {
             continue;
         }
-        if in_cooldown(state, monitor, &target, event_type).await {
-            record_delivery(
+        if !enabled_for(&target, event_type) {
+            continue;
+        }
+        if event_type == "monitor_down"
+            && policy::has_open_event(state, &monitor.id, &target.channel_id, "monitor_down").await
+        {
+            continue;
+        }
+        if event_type != "monitor_recovery"
+            && policy::in_cooldown(
                 state,
-                monitor,
-                Some(&target),
+                &monitor.id,
+                &target.channel_id,
                 event_type,
-                None,
-                Some("通知冷却中，已跳过发送".into()),
+                target.cooldown_sec,
             )
-            .await;
+            .await
+        {
+            continue;
+        }
+        if let Some((limit, window_sec)) = group_burst_settings
+            && policy::group_burst_limited(
+                state,
+                monitor.service_id.as_deref(),
+                &target.channel_id,
+                limit,
+                window_sec,
+            )
+            .await
+        {
+            tracing::info!(
+                monitor_id = %monitor.id,
+                channel_id = %target.channel_id,
+                "同一分组告警风暴限流中，跳过发送"
+            );
             continue;
         }
         let config = state
@@ -122,18 +125,40 @@ pub async fn dispatch(
             continue;
         };
         if !channel_allows_service(&config, monitor.service_id.as_deref()) {
-            record_delivery(
-                state,
-                monitor,
-                Some(&target),
-                event_type,
-                None,
-                Some("通知通道未作用于当前服务".into()),
-            )
-            .await;
             continue;
         }
-        match notify::send(&client, &target.channel_type, &config, &event).await {
+        if event.is_none() {
+            let service = load_service(state, monitor).await;
+            event = Some(NotificationEvent {
+                event_type: event_type.into(),
+                monitor_id: monitor.id.clone(),
+                monitor_name: monitor.name.clone(),
+                check_label: check_label(monitor).into(),
+                service_name: service.as_ref().map(|item| item.0.clone()),
+                space_name: service.as_ref().and_then(|item| item.1.clone()),
+                group_name: service.as_ref().and_then(|item| item.2.clone()),
+                status: result.status.clone(),
+                message: result
+                    .error_message
+                    .clone()
+                    .unwrap_or_else(|| default_message(&result.status)),
+                target: monitor
+                    .target_url
+                    .clone()
+                    .or_else(|| monitor.domain.clone()),
+                latency_ms: result.latency_ms,
+                status_code: result.status_code,
+                checked_at: checked_at.into(),
+            });
+        }
+        match notify::send(
+            &client,
+            &target.channel_type,
+            &config,
+            event.as_ref().expect("通知事件应已初始化"),
+        )
+        .await
+        {
             Ok(result) => {
                 record_delivery(
                     state,
@@ -146,9 +171,13 @@ pub async fn dispatch(
                 .await
             }
             Err(error) => {
-                let message = error.to_string();
+                let message = notify::redact_sensitive_text(&error.to_string());
                 let result = notify::failure_result(&error);
-                tracing::warn!(channel_id = %target.channel_id, ?error, "通知发送失败");
+                tracing::warn!(
+                    channel_id = %target.channel_id,
+                    error = %message,
+                    "通知发送失败"
+                );
                 record_delivery(
                     state,
                     monitor,
@@ -173,15 +202,6 @@ fn default_message(status: &str) -> String {
     .into()
 }
 
-fn transition(previous: &str, current: &str) -> Option<&'static str> {
-    match (previous, current) {
-        ("up", "down") | ("warning", "down") | ("unknown", "down") => Some("monitor_down"),
-        ("down", "up") | ("warning", "up") => Some("monitor_recovery"),
-        ("up", "warning") | ("unknown", "warning") => Some("monitor_warning"),
-        _ => None,
-    }
-}
-
 fn check_label(monitor: &MonitorRow) -> &'static str {
     match monitor.monitor_type.as_str() {
         "http" => "HTTP",
@@ -201,27 +221,6 @@ fn enabled_for(target: &DeliveryTarget, event_type: &str) -> bool {
         "monitor_warning" => target.notify_on_warning,
         _ => false,
     }
-}
-
-async fn in_cooldown(
-    state: &AppState,
-    monitor: &MonitorRow,
-    target: &DeliveryTarget,
-    event_type: &str,
-) -> bool {
-    let cutoff = (Utc::now() - Duration::seconds(target.cooldown_sec.max(0))).to_rfc3339();
-    sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM notification_deliveries WHERE monitor_id = ? AND channel_id = ? \
-         AND event_type = ? AND success = 1 AND delivered_at >= ?",
-    )
-    .bind(&monitor.id)
-    .bind(&target.channel_id)
-    .bind(event_type)
-    .bind(cutoff)
-    .fetch_one(&state.pool)
-    .await
-    .unwrap_or(0)
-        > 0
 }
 
 async fn record_delivery(
@@ -260,7 +259,11 @@ async fn record_delivery(
     .bind(request_payload)
     .bind(response_status_code)
     .bind(response_summary)
-    .bind(error_message)
+    .bind(
+        error_message
+            .as_deref()
+            .map(notify::redact_sensitive_text),
+    )
     .bind(Utc::now().to_rfc3339())
     .execute(&state.pool)
     .await;
@@ -302,17 +305,7 @@ fn channel_allows_service(config: &serde_json::Value, service_id: Option<&str>) 
 
 #[cfg(test)]
 mod tests {
-    use super::{default_message, transition};
-
-    #[test]
-    fn only_relevant_status_changes_emit_events() {
-        assert_eq!(transition("up", "down"), Some("monitor_down"));
-        assert_eq!(transition("down", "up"), Some("monitor_recovery"));
-        assert_eq!(transition("unknown", "down"), Some("monitor_down"));
-        assert_eq!(transition("unknown", "warning"), Some("monitor_warning"));
-        assert_eq!(transition("unknown", "up"), None);
-        assert_eq!(transition("down", "down"), None);
-    }
+    use super::default_message;
 
     #[test]
     fn default_recovery_message_is_healthy() {

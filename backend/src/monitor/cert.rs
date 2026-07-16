@@ -12,15 +12,55 @@ use x509_parser::{extensions::GeneralName, parse_x509_certificate};
 use crate::{models::monitor::MonitorRow, monitor::CheckResult, state::AppState};
 
 pub async fn check(state: &AppState, monitor: &MonitorRow) -> CheckResult {
+    let attempts = monitor.retries.max(0) + 1;
+    let mut last = CheckResult::down("检查未执行");
+    for attempt in 0..attempts {
+        last = check_once(state, monitor).await;
+        if last.status != "down" || attempt + 1 == attempts {
+            return last;
+        }
+        tracing::warn!(
+            monitor_id = %monitor.id,
+            attempt = attempt + 1,
+            attempts,
+            error = last.error_message.as_deref().unwrap_or("证书检查失败"),
+            "TLS 证书检查失败，等待重试"
+        );
+        tokio::time::sleep(Duration::from_secs(monitor.retry_interval_sec.max(0) as u64)).await;
+    }
+    last
+}
+
+async fn check_once(state: &AppState, monitor: &MonitorRow) -> CheckResult {
     match tokio::time::timeout(
         Duration::from_secs(monitor.timeout_sec.max(1) as u64),
         check_inner(state, monitor),
     )
     .await
     {
-        Ok(result) => result.unwrap_or_else(|error| CheckResult::down(error.to_string())),
+        Ok(result) => result.unwrap_or_else(|error| CheckResult::down(cert_error_message(&error))),
         Err(_) => CheckResult::down("证书检查超时"),
     }
+}
+
+fn cert_error_message(error: &anyhow::Error) -> String {
+    if error.chain().any(|cause| {
+        let message = cause.to_string();
+        message.contains("Temporary failure in name resolution")
+            || message.contains("failed to lookup address information")
+    }) {
+        return "证书域名解析失败".into();
+    }
+    let message = error.to_string();
+    if message.contains("Connection refused") {
+        return "证书服务连接被拒绝".into();
+    }
+    if message.to_ascii_lowercase().contains("certificate")
+        || message.to_ascii_lowercase().contains("tls")
+    {
+        return "TLS 证书握手失败".into();
+    }
+    message
 }
 
 async fn check_inner(state: &AppState, monitor: &MonitorRow) -> anyhow::Result<CheckResult> {
@@ -91,6 +131,7 @@ async fn check_inner(state: &AppState, monitor: &MonitorRow) -> anyhow::Result<C
             })
             .to_string(),
         ),
+        internal_error: false,
     })
 }
 

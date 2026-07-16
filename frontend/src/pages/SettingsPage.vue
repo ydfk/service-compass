@@ -22,6 +22,9 @@ const logRetentionDays = ref(30)
 const monitorChecksMaxPerMonitor = ref(2000)
 const certExpiryWarningDays = ref(30)
 const notificationCooldownSec = ref(300)
+const notificationFailureThreshold = ref(2)
+const notificationGroupBurstLimit = ref(3)
+const notificationGroupBurstWindowSec = ref(120)
 const dashboardRefreshIntervalSec = ref(30)
 const anonymousAccessCidrs = ref('')
 const serverTimeZone = ref('UTC')
@@ -36,6 +39,9 @@ async function save() {
     monitor_checks_max_per_monitor: monitorChecksMaxPerMonitor.value,
     cert_expiry_warning_days: certExpiryWarningDays.value,
     notification_cooldown_sec: notificationCooldownSec.value,
+    notification_failure_threshold: notificationFailureThreshold.value,
+    notification_group_burst_limit: notificationGroupBurstLimit.value,
+    notification_group_burst_window_sec: notificationGroupBurstWindowSec.value,
     dashboard_refresh_interval_sec: dashboardRefreshIntervalSec.value,
     anonymous_access_cidrs: anonymousAccessCidrs.value,
   })
@@ -56,6 +62,9 @@ onMounted(async () => {
   monitorChecksMaxPerMonitor.value = settings.monitor_checks_max_per_monitor
   certExpiryWarningDays.value = settings.cert_expiry_warning_days
   notificationCooldownSec.value = settings.notification_cooldown_sec
+  notificationFailureThreshold.value = settings.notification_failure_threshold
+  notificationGroupBurstLimit.value = settings.notification_group_burst_limit
+  notificationGroupBurstWindowSec.value = settings.notification_group_burst_window_sec
   dashboardRefreshIntervalSec.value = settings.dashboard_refresh_interval_sec
   anonymousAccessCidrs.value = settings.anonymous_access_cidrs
   serverTimeZone.value = settings.timezone || 'UTC'
@@ -76,6 +85,18 @@ onMounted(async () => {
       <NFormItem label="系统日志保留天数"><NInputNumber v-model:value="logRetentionDays" :min="1" :max="365" /></NFormItem>
       <NFormItem label="证书到期提醒提前天数"><NInputNumber v-model:value="certExpiryWarningDays" :min="1" :max="365" /></NFormItem>
       <NFormItem label="通知冷却时间（秒）"><NInputNumber v-model:value="notificationCooldownSec" :min="0" :max="86400" /></NFormItem>
+      <NFormItem label="连续失败多少次后通知">
+        <NInputNumber v-model:value="notificationFailureThreshold" :min="1" :max="10" />
+        <template #feedback>默认 2 次。单次探测失败仍会记录，但不会立即发送 Down。</template>
+      </NFormItem>
+      <NFormItem label="同分组窗口内最多发送 Down">
+        <NInputNumber v-model:value="notificationGroupBurstLimit" :min="0" :max="100" />
+        <template #feedback>默认 3 条，设为 0 可关闭告警风暴限流。</template>
+      </NFormItem>
+      <NFormItem label="同分组告警统计窗口（秒）">
+        <NInputNumber v-model:value="notificationGroupBurstWindowSec" :min="10" :max="3600" />
+        <template #feedback>默认 120 秒；超过数量上限的同组 Down 不发送，对应恢复也不会发送。</template>
+      </NFormItem>
       <NFormItem label="首页自动刷新间隔（秒）"><NInputNumber v-model:value="dashboardRefreshIntervalSec" :min="5" :max="3600" /></NFormItem>
       <NFormItem label="服务端时区">
         <NInput :value="serverTimeZone" readonly />

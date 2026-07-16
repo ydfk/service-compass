@@ -101,6 +101,7 @@ async fn check_once(state: &AppState, monitor: &MonitorRow) -> Result<CheckResul
             })
             .to_string(),
         ),
+        internal_error: false,
     })
 }
 

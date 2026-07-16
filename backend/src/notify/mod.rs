@@ -1,5 +1,6 @@
 pub mod bark;
 pub mod dispatcher;
+pub mod policy;
 pub mod synology_chat;
 pub mod webhook;
 
@@ -75,7 +76,11 @@ pub async fn send(
             status_code = value.status_code,
             "第三方通知发送完成"
         ),
-        Err(error) => tracing::warn!(channel_type, ?error, "第三方通知发送失败"),
+        Err(error) => tracing::warn!(
+            channel_type,
+            error = %redact_sensitive_text(&error.to_string()),
+            "第三方通知发送失败"
+        ),
     }
     result
 }
@@ -88,7 +93,7 @@ pub async fn response_result(
 ) -> Result<SendResult> {
     let status = response.status();
     let body = response.text().await.unwrap_or_default();
-    let summary = body.chars().take(512).collect::<String>();
+    let summary = redact_sensitive_text(&body.chars().take(512).collect::<String>());
     let result = SendResult {
         status_code: status.as_u16(),
         response_summary: summary.clone(),
@@ -112,6 +117,40 @@ pub fn required<'a>(config: &'a Value, key: &str) -> Result<&'a str> {
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
         .with_context(|| format!("缺少通知配置 {key}"))
+}
+
+pub fn redact_sensitive_text(input: &str) -> String {
+    [
+        "access_token",
+        "refresh_token",
+        "api_key",
+        "apikey",
+        "token",
+        "secret",
+        "password",
+        "device_key",
+    ]
+    .into_iter()
+    .fold(input.to_owned(), |text, key| redact_parameter(&text, key))
+}
+
+fn redact_parameter(input: &str, key: &str) -> String {
+    let pattern = format!("{key}=");
+    let mut output = input.to_owned();
+    let mut search_from = 0;
+    loop {
+        let lowercase = output.to_ascii_lowercase();
+        let Some(relative_start) = lowercase[search_from..].find(&pattern) else {
+            return output;
+        };
+        let value_start = search_from + relative_start + pattern.len();
+        let value_end = output.as_bytes()[value_start..]
+            .iter()
+            .position(|byte| matches!(byte, b'&' | b' ' | b')' | b']' | b'}' | b'"' | b'\''))
+            .map_or(output.len(), |offset| value_start + offset);
+        output.replace_range(value_start..value_end, "***");
+        search_from = value_start + 3;
+    }
 }
 
 pub fn status_icon(status: &str) -> &'static str {
@@ -195,7 +234,10 @@ fn format_checked_at(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use crate::{models::notification::NotificationEvent, notify::status_message};
+    use crate::{
+        models::notification::NotificationEvent,
+        notify::{redact_sensitive_text, status_message},
+    };
 
     #[test]
     fn status_message_matches_chat_style() {
@@ -228,5 +270,15 @@ mod tests {
         assert!(message.contains("状态码：404"));
         assert!(message.contains("详情：Request failed with status code 404"));
         assert!(message.ends_with("—— ServiceCompass ——"));
+    }
+
+    #[test]
+    fn sensitive_query_values_are_redacted() {
+        let text = "request failed: https://example.com/hook?token=secret&api_key=abc)";
+        let redacted = redact_sensitive_text(text);
+        assert_eq!(
+            redacted,
+            "request failed: https://example.com/hook?token=***&api_key=***)"
+        );
     }
 }

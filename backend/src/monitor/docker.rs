@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use bollard::{Docker, query_parameters::ListContainersOptionsBuilder};
@@ -20,9 +20,29 @@ type DockerBinding = (
 );
 
 pub async fn check(state: &AppState, monitor: &MonitorRow) -> CheckResult {
-    check_once(state, monitor)
-        .await
-        .unwrap_or_else(|error| CheckResult::down(error.to_string()))
+    let attempts = monitor.retries.max(0) + 1;
+    let mut last = CheckResult::down("检查未执行");
+    for attempt in 0..attempts {
+        last = match check_once(state, monitor).await {
+            Ok(result) => result,
+            Err(error) if error.downcast_ref::<sqlx::Error>().is_some() => {
+                return CheckResult::internal("Docker 检查读取本地配置失败");
+            }
+            Err(error) => CheckResult::down(error.to_string()),
+        };
+        if last.status != "down" || attempt + 1 == attempts {
+            return last;
+        }
+        tracing::warn!(
+            monitor_id = %monitor.id,
+            attempt = attempt + 1,
+            attempts,
+            error = last.error_message.as_deref().unwrap_or("Docker 检查失败"),
+            "Docker 检查失败，等待重试"
+        );
+        tokio::time::sleep(Duration::from_secs(monitor.retry_interval_sec.max(0) as u64)).await;
+    }
+    last
 }
 
 async fn check_once(state: &AppState, monitor: &MonitorRow) -> Result<CheckResult> {
@@ -113,6 +133,7 @@ async fn check_once(state: &AppState, monitor: &MonitorRow) -> Result<CheckResul
         extra_json: Some(
             serde_json::json!({ "container_status": status, "health_status": health }).to_string(),
         ),
+        internal_error: false,
     })
 }
 
