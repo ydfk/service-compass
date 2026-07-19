@@ -10,6 +10,8 @@ pub struct Config {
     pub secret_file: PathBuf,
     pub static_dir: PathBuf,
     pub log_dir: PathBuf,
+    pub webauthn_origin: Option<String>,
+    pub webauthn_rp_id: Option<String>,
     pub production: bool,
 }
 
@@ -42,6 +44,13 @@ impl Config {
                         PathBuf::from("data/logs")
                     }
                 }),
+            webauthn_origin: env::var("SERVICECOMPASS_WEBAUTHN_ORIGIN")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+                .or_else(|| (!production).then(|| "http://localhost:5173".into())),
+            webauthn_rp_id: env::var("SERVICECOMPASS_WEBAUTHN_RP_ID")
+                .ok()
+                .filter(|value| !value.trim().is_empty()),
             production,
         })
     }

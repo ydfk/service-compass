@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import { api } from '../api/client'
+import { authenticateWithPasskey } from '../api/passkeys'
 
 export const useAuthStore = defineStore('auth', () => {
   const session = ref(localStorage.getItem('service-compass-session'))
@@ -12,9 +13,11 @@ export const useAuthStore = defineStore('auth', () => {
       method: 'POST',
       body: JSON.stringify({ username: loginUsername, password }),
     })
-    session.value = response.token
-    username.value = response.username
-    localStorage.setItem('service-compass-session', response.token)
+    setSession(response)
+  }
+
+  async function loginWithPasskey() {
+    setSession(await authenticateWithPasskey())
   }
 
   async function verify() {
@@ -43,5 +46,11 @@ export const useAuthStore = defineStore('auth', () => {
     localStorage.removeItem('service-compass-session')
   }
 
-  return { session, username, authenticated, login, verify, logout, clear }
+  function setSession(response: { token: string; username: string }) {
+    session.value = response.token
+    username.value = response.username
+    localStorage.setItem('service-compass-session', response.token)
+  }
+
+  return { session, username, authenticated, login, loginWithPasskey, verify, logout, clear }
 })

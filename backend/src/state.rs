@@ -3,7 +3,7 @@ use std::{collections::HashSet, sync::Arc};
 use sqlx::SqlitePool;
 use tokio::sync::RwLock;
 
-use crate::{config::Config, crypto::SecretBox};
+use crate::{config::Config, crypto::SecretBox, passkey::PasskeyService};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -11,17 +11,20 @@ pub struct AppState {
     pub config: Arc<Config>,
     pub sessions: Arc<RwLock<HashSet<String>>>,
     pub secrets: Arc<SecretBox>,
+    pub passkeys: Arc<PasskeyService>,
 }
 
 impl AppState {
     pub fn new(pool: SqlitePool, config: Arc<Config>) -> anyhow::Result<Self> {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let secrets = Arc::new(SecretBox::load(&config)?);
+        let passkeys = Arc::new(PasskeyService::new(&config)?);
         Ok(Self {
             pool,
             config,
             sessions: Arc::new(RwLock::new(HashSet::new())),
             secrets,
+            passkeys,
         })
     }
 }

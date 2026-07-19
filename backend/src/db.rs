@@ -69,6 +69,17 @@ async fn ensure_defaults(pool: &SqlitePool) -> Result<()> {
         .await?;
         tracing::warn!("已创建默认管理员 admin，请登录后立即修改密码");
     }
+    let has_passkey_user_id: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM admin_users WHERE id = 1 AND passkey_user_id IS NOT NULL)",
+    )
+    .fetch_one(pool)
+    .await?;
+    if !has_passkey_user_id {
+        sqlx::query("UPDATE admin_users SET passkey_user_id = ? WHERE id = 1")
+            .bind(uuid::Uuid::new_v4().to_string())
+            .execute(pool)
+            .await?;
+    }
     Ok(())
 }
 

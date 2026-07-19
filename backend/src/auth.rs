@@ -52,13 +52,24 @@ pub async fn login(
         tracing::warn!(username = input.username.trim(), "管理员登录失败");
         return Err(AppError::Unauthorized);
     }
-    let token = Uuid::new_v4().to_string();
-    state.sessions.write().await.insert(token.clone());
+    let (token, response) = create_session(&state, username.clone()).await;
     tracing::info!(username, "管理员登录成功");
     Ok((
-        [(SET_COOKIE, session_cookie(&token))],
-        Json(SessionResponse { token, username }),
+        [(
+            SET_COOKIE,
+            session_cookie(&token, state.passkeys.secure_cookie()),
+        )],
+        Json(response),
     ))
+}
+
+pub(crate) async fn create_session(
+    state: &AppState,
+    username: String,
+) -> (String, SessionResponse) {
+    let token = Uuid::new_v4().to_string();
+    state.sessions.write().await.insert(token.clone());
+    (token.clone(), SessionResponse { token, username })
 }
 
 pub async fn me(State(state): State<AppState>) -> AppResult<Json<serde_json::Value>> {
@@ -109,7 +120,10 @@ pub async fn logout(
         state.sessions.write().await.remove(token);
     }
     Ok((
-        [(SET_COOKIE, clear_session_cookie())],
+        [(
+            SET_COOKIE,
+            clear_session_cookie(state.passkeys.secure_cookie()),
+        )],
         Json(serde_json::json!({ "ok": true })),
     ))
 }
@@ -171,12 +185,14 @@ fn cookie_token(request: &Request) -> Option<&str> {
         .find_map(|item| item.strip_prefix("service-compass-session="))
 }
 
-fn session_cookie(token: &str) -> String {
-    format!("service-compass-session={token}; Path=/; HttpOnly; SameSite=Lax")
+pub(crate) fn session_cookie(token: &str, secure: bool) -> String {
+    let secure_attribute = if secure { "; Secure" } else { "" };
+    format!("service-compass-session={token}; Path=/; HttpOnly; SameSite=Lax{secure_attribute}")
 }
 
-fn clear_session_cookie() -> String {
-    "service-compass-session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0".into()
+fn clear_session_cookie(secure: bool) -> String {
+    let secure_attribute = if secure { "; Secure" } else { "" };
+    format!("service-compass-session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{secure_attribute}")
 }
 
 pub fn hash_password(password: &str) -> anyhow::Result<String> {

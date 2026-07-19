@@ -15,6 +15,8 @@ async fn test_state() -> AppState {
         secret_file: Path::new("target/test-secret.key").into(),
         static_dir: Path::new("missing").into(),
         log_dir: Path::new("target/test-logs").into(),
+        webauthn_origin: Some("http://localhost:3000".into()),
+        webauthn_rp_id: None,
         production: false,
     });
     AppState::new(db::test_pool().await, config).unwrap()
@@ -100,6 +102,68 @@ async fn login_creates_an_accepted_session() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn passkey_status_is_public_and_has_no_credentials_initially() {
+    let response = test_app()
+        .await
+        .oneshot(
+            Request::get("/api/auth/passkeys/status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 1024).await.unwrap();
+    let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(payload["enabled"], true);
+    assert_eq!(payload["available"], false);
+}
+
+#[tokio::test]
+async fn passkey_registration_requires_login() {
+    let response = test_app()
+        .await
+        .oneshot(
+            Request::post("/api/auth/passkeys/registration/start")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"name":"Windows Hello"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn logged_in_admin_can_start_passkey_registration() {
+    let app = test_app().await;
+    let token = login_token(&app).await;
+    let response = app
+        .oneshot(
+            Request::post("/api/auth/passkeys/registration/start")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"name":"Windows Hello"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 4096).await.unwrap();
+    let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(payload["challenge_id"].as_str().is_some());
+    assert!(
+        payload["options"]["publicKey"]["challenge"]
+            .as_str()
+            .is_some()
+    );
+    assert_eq!(
+        payload["options"]["publicKey"]["rp"]["name"],
+        "ServiceCompass"
+    );
 }
 
 #[tokio::test]

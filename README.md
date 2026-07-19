@@ -31,7 +31,7 @@ ServiceCompass 把“服务”放在中心：你可以先维护一个清爽的�
 - Docker 辅助：扫描候选容器，手动确认后再添加服务和关联监控
 - 通知通道：Bark、Webhook、Synology Chat，支持按服务范围生效
 - 单镜像部署：Rust 后端托管 Vue 前端 dist，SQLite 数据落盘
-- 管理功能：账号密码登录、系统日志、亮/暗主题、版本更新提示
+- 管理功能：账号密码与 Passkey 登录、系统日志、亮/暗主题、版本更新提示
 
 ## 技术栈
 
@@ -59,6 +59,14 @@ http://服务器地址:3010
 ```
 
 默认账号和密码均为 `admin`。首次登录后请立即在管理端修改账号密码。
+
+如需启用 Passkey，请先为站点配置 HTTPS，并把浏览器实际访问的 Origin 传给容器：
+
+```bash
+SERVICECOMPASS_WEBAUTHN_ORIGIN=https://compass.example.com docker compose up -d --build
+```
+
+登录后可在「设置 → Passkey」注册 Windows Hello、Touch ID、手机或安全密钥。密码登录会保留作为找回方式。
 
 数据、SQLite 数据库和加密密钥默认保存在 `./data`，升级或迁移前请备份该目录。
 
@@ -145,6 +153,10 @@ docker compose build
 | `SERVICECOMPASS_STATIC_DIR` | `frontend/dist` | 前端静态文件目录 |
 | `SERVICECOMPASS_LOG_DIR` | `data/logs` | 系统日志文件目录 |
 | `SERVICECOMPASS_LOG_RETENTION_DAYS` | `30` | 系统日志文件保留天数 |
+| `SERVICECOMPASS_WEBAUTHN_ORIGIN` | 开发环境为 `http://localhost:5173`，生产环境为空 | Passkey 使用的公开 Origin，必须与浏览器地址一致且不含路径 |
+| `SERVICECOMPASS_WEBAUTHN_RP_ID` | 从 Origin 主机名推导 | Passkey RP ID；注册凭据后不要修改 |
+
+Passkey 在生产环境中要求 HTTPS。Origin 需要包含实际协议、域名和非默认端口（如有），例如 `https://compass.example.com:8443`。如果站点只使用单一域名，通常无需手动设置 RP ID。
 
 ## 发布
 

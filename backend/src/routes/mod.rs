@@ -12,12 +12,21 @@ pub mod version;
 
 use axum::{Json, Router, routing::get};
 
-use crate::{auth, state::AppState, time};
+use crate::{auth, passkey, state::AppState, time};
 
 pub fn public() -> Router<AppState> {
     Router::new()
         .route("/api/health", get(health))
         .route("/api/auth/login", axum::routing::post(auth::login))
+        .route("/api/auth/passkeys/status", get(passkey::status))
+        .route(
+            "/api/auth/passkeys/authentication/start",
+            axum::routing::post(passkey::start_authentication),
+        )
+        .route(
+            "/api/auth/passkeys/authentication/finish",
+            axum::routing::post(passkey::finish_authentication),
+        )
 }
 
 pub fn public_content() -> Router<AppState> {
@@ -36,6 +45,19 @@ pub fn protected() -> Router<AppState> {
         .route(
             "/api/auth/credentials",
             axum::routing::put(auth::update_credentials),
+        )
+        .route("/api/auth/passkeys", get(passkey::list_credentials))
+        .route(
+            "/api/auth/passkeys/{id}",
+            axum::routing::delete(passkey::delete_credential),
+        )
+        .route(
+            "/api/auth/passkeys/registration/start",
+            axum::routing::post(passkey::start_registration),
+        )
+        .route(
+            "/api/auth/passkeys/registration/finish",
+            axum::routing::post(passkey::finish_registration),
         )
         .merge(groups::router())
         .merge(icons::router())

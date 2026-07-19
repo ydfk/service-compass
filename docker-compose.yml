@@ -5,6 +5,9 @@ services:
     restart: unless-stopped
     ports:
       - "3010:3000"
+    environment:
+      SERVICECOMPASS_WEBAUTHN_ORIGIN: ${SERVICECOMPASS_WEBAUTHN_ORIGIN:-}
+      SERVICECOMPASS_WEBAUTHN_RP_ID: ${SERVICECOMPASS_WEBAUTHN_RP_ID:-}
     volumes:
       - ./data:/data
       # 启用本机 Docker 发现时再取消下一行注释

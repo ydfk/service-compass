@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { DeviceFloppy, Key } from '@vicons/tabler'
+import { DeviceFloppy, Fingerprint, Key, Trash } from '@vicons/tabler'
 import {
   NAlert,
   NButton,
@@ -9,13 +9,20 @@ import {
   NIcon,
   NInput,
   NInputNumber,
+  NPopconfirm,
   useMessage,
 } from 'naive-ui'
 import { onMounted, reactive, ref } from 'vue'
 import { api } from '../api/client'
+import {
+  browserSupportsPasskeys,
+  passkeyErrorMessage,
+  registerPasskey,
+  type PasskeyOverview,
+} from '../api/passkeys'
 import { settingsApi } from '../api/settings'
 import { useAuthStore } from '../stores/auth'
-import { setAppTimeZone } from '../utils/time'
+import { formatDateTime, setAppTimeZone } from '../utils/time'
 
 const retentionDays = ref(30)
 const logRetentionDays = ref(30)
@@ -29,6 +36,9 @@ const dashboardRefreshIntervalSec = ref(30)
 const anonymousAccessCidrs = ref('')
 const serverTimeZone = ref('UTC')
 const credentials = reactive({ current_password: '', username: '', new_password: '' })
+const passkeys = ref<PasskeyOverview | null>(null)
+const passkeyName = ref('我的设备')
+const passkeyLoading = ref(false)
 const message = useMessage()
 const auth = useAuthStore()
 
@@ -55,6 +65,29 @@ async function updateCredentials() {
   window.location.assign('/login')
 }
 
+async function loadPasskeys() {
+  passkeys.value = await api<PasskeyOverview>('/api/auth/passkeys')
+}
+
+async function addPasskey() {
+  passkeyLoading.value = true
+  try {
+    await registerPasskey(passkeyName.value.trim())
+    await loadPasskeys()
+    message.success('Passkey 已注册')
+  } catch (error) {
+    message.error(passkeyErrorMessage(error, 'Passkey 注册失败'))
+  } finally {
+    passkeyLoading.value = false
+  }
+}
+
+async function removePasskey(id: string) {
+  await api(`/api/auth/passkeys/${encodeURIComponent(id)}`, { method: 'DELETE' })
+  await loadPasskeys()
+  message.success('Passkey 已删除')
+}
+
 onMounted(async () => {
   const settings = await settingsApi.get()
   retentionDays.value = settings.retention_days
@@ -70,6 +103,7 @@ onMounted(async () => {
   serverTimeZone.value = settings.timezone || 'UTC'
   setAppTimeZone(settings.timezone)
   credentials.username = auth.username || (await api<{ username: string }>('/api/auth/me')).username
+  await loadPasskeys()
 })
 </script>
 
@@ -120,6 +154,49 @@ onMounted(async () => {
         <NButton type="primary" :disabled="!credentials.current_password || credentials.new_password.length < 6" @click="updateCredentials"><template #icon><NIcon :component="Key" /></template>修改并重新登录</NButton>
       </NForm>
     </NCard>
+    <NCard title="Passkey">
+      <NAlert v-if="passkeys && !passkeys.enabled" type="warning" :bordered="false">
+        Passkey 尚未启用。请设置公开访问地址 SERVICECOMPASS_WEBAUTHN_ORIGIN 后重启服务。
+      </NAlert>
+      <template v-else-if="passkeys">
+        <div class="passkey-config">
+          <span>Origin：{{ passkeys.origin }}</span>
+          <span>RP ID：{{ passkeys.rp_id }}</span>
+        </div>
+        <NAlert v-if="!browserSupportsPasskeys()" type="warning" :bordered="false">
+          当前浏览器或访问方式不支持 Passkey，请通过 HTTPS 访问。
+        </NAlert>
+        <NFormItem label="Passkey 名称">
+          <NInput v-model:value="passkeyName" maxlength="80" placeholder="例如：Windows Hello、iPhone" />
+        </NFormItem>
+        <NButton
+          type="primary"
+          :loading="passkeyLoading"
+          :disabled="!browserSupportsPasskeys() || !passkeyName.trim()"
+          @click="addPasskey"
+        >
+          <template #icon><NIcon :component="Fingerprint" /></template>注册新 Passkey
+        </NButton>
+        <div v-if="passkeys.credentials.length" class="passkey-list">
+          <div v-for="item in passkeys.credentials" :key="item.id" class="passkey-item">
+            <div>
+              <strong>{{ item.name }}</strong>
+              <span>注册：{{ formatDateTime(item.created_at) }}</span>
+              <span>最近使用：{{ formatDateTime(item.last_used_at) }}</span>
+            </div>
+            <NPopconfirm @positive-click="removePasskey(item.id)">
+              <template #trigger>
+                <NButton quaternary type="error" aria-label="删除 Passkey">
+                  <template #icon><NIcon :component="Trash" /></template>
+                </NButton>
+              </template>
+              确认删除这个 Passkey？密码登录仍会保留。
+            </NPopconfirm>
+          </div>
+        </div>
+        <p v-else class="empty-passkeys">尚未注册 Passkey。请至少保留密码作为找回方式。</p>
+      </template>
+    </NCard>
   </div>
   <NAlert type="info" :bordered="false" class="note">非上述网段访问时，首页数据和管理内容都必须登录后查看。通知凭据和加密密钥不会以明文返回前端。</NAlert>
 </template>
@@ -130,4 +207,10 @@ onMounted(async () => {
 .page-header span { color: #75859b; }
 .settings-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(18rem, 1fr)); gap: 1rem; max-width: 58rem; margin-top: 1.5rem; }
 .note { max-width: 58rem; margin-top: 1rem; }
+.passkey-config { display: grid; gap: 0.25rem; margin-bottom: 1rem; color: #8190a5; font-family: "IBM Plex Mono", monospace; font-size: 0.75rem; overflow-wrap: anywhere; }
+.passkey-list { display: grid; gap: 0.6rem; margin-top: 1rem; }
+.passkey-item { display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding: 0.8rem; border: 1px solid rgb(129 144 165 / 18%); border-radius: 0.65rem; }
+.passkey-item div { display: grid; gap: 0.2rem; }
+.passkey-item span, .empty-passkeys { color: #8190a5; font-size: 0.78rem; }
+.empty-passkeys { margin: 1rem 0 0; }
 </style>

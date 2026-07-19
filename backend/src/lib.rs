@@ -11,6 +11,7 @@ pub mod maintenance;
 pub mod models;
 pub mod monitor;
 pub mod notify;
+pub mod passkey;
 pub mod routes;
 pub mod state;
 pub mod time;
