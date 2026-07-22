@@ -289,7 +289,11 @@ async fn save_webdav(
     bytes: Vec<u8>,
 ) -> AppResult<TargetResult> {
     let client = Client::new();
-    put_webdav(state, config, &client, filename, bytes).await
+    let result = put_webdav(state, config, &client, filename, bytes).await?;
+    if let Err(error) = cleanup_webdav(state, config, &client).await {
+        tracing::warn!(?error, "WebDAV 旧备份清理失败");
+    }
+    Ok(result)
 }
 
 async fn test_webdav(
@@ -367,6 +371,88 @@ async fn put_webdav(
         http_status_code: Some(i64::from(status_code)),
         response_summary: (!summary.is_empty()).then_some(summary),
     })
+}
+
+async fn cleanup_webdav(
+    state: &AppState,
+    config: &BackupConfigRow,
+    client: &Client,
+) -> AppResult<()> {
+    let base = webdav_base(config)?;
+    let response = webdav_request(
+        state,
+        config,
+        client,
+        Method::from_bytes(b"PROPFIND").unwrap(),
+        &base,
+    )
+    .header("Depth", "1")
+    .send()
+    .await
+    .map_err(|error| AppError::External(format!("WebDAV 备份列表请求失败：{error}")))?;
+    let status = response.status();
+    let body = response.text().await.unwrap_or_default();
+    if !status.is_success() {
+        let summary = body.chars().take(512).collect::<String>();
+        return Err(AppError::External(format!(
+            "WebDAV 备份列表请求失败：HTTP {} {}",
+            status.as_u16(),
+            summary
+        )));
+    }
+
+    for filename in obsolete_backup_names(&body, config.retention_count.max(1) as usize) {
+        let url = format!("{}/{}", base.trim_end_matches('/'), filename);
+        match webdav_request(state, config, client, Method::DELETE, &url)
+            .send()
+            .await
+        {
+            Ok(response)
+                if response.status().is_success() || response.status() == StatusCode::NOT_FOUND => {
+            }
+            Ok(response) => tracing::warn!(
+                filename,
+                status = response.status().as_u16(),
+                "WebDAV 旧备份删除失败"
+            ),
+            Err(error) => tracing::warn!(filename, ?error, "WebDAV 旧备份删除请求失败"),
+        }
+    }
+    Ok(())
+}
+
+fn obsolete_backup_names(response_body: &str, retention_count: usize) -> Vec<String> {
+    const PREFIX: &str = "service-compass-backup-";
+    const SUFFIX: &str = ".zip";
+
+    let mut backups = response_body
+        .match_indices(PREFIX)
+        .filter_map(|(start, _)| {
+            let tail = &response_body[start..];
+            let end = tail.find(SUFFIX)? + SUFFIX.len();
+            let filename = &tail[..end];
+            valid_backup_filename(filename).then(|| filename.to_owned())
+        })
+        .collect::<Vec<_>>();
+    backups.sort_unstable_by(|left, right| right.cmp(left));
+    backups.dedup();
+    backups.into_iter().skip(retention_count).collect()
+}
+
+fn valid_backup_filename(filename: &str) -> bool {
+    let Some(timestamp) = filename
+        .strip_prefix("service-compass-backup-")
+        .and_then(|value| value.strip_suffix(".zip"))
+    else {
+        return false;
+    };
+    let Some((date, time)) = timestamp.split_once('-') else {
+        return false;
+    };
+    date.len() == 8
+        && time.len() == 6
+        && date.bytes().all(|value| value.is_ascii_digit())
+        && time.bytes().all(|value| value.is_ascii_digit())
 }
 
 async fn save_oss(
@@ -765,4 +851,48 @@ fn response_summary_from_error(message: &str) -> Option<String> {
         .trim_start_matches(|character: char| character.is_ascii_digit())
         .trim();
     (!after_status.is_empty()).then(|| after_status.chars().take(512).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{obsolete_backup_names, valid_backup_filename};
+
+    #[test]
+    fn finds_obsolete_webdav_backups_in_newest_first_order() {
+        let response = r#"
+            <d:multistatus xmlns:d="DAV:">
+                <d:response><d:href>/dav/service-compass/service-compass-backup-20260720-030022.zip</d:href></d:response>
+                <d:response><d:href>/dav/service-compass/unrelated.zip</d:href></d:response>
+                <d:response><d:href>/dav/service-compass/service-compass-backup-20260722-030059.zip</d:href></d:response>
+                <d:response><d:href>/dav/service-compass/service-compass-backup-20260719-030042.zip</d:href></d:response>
+                <d:response><d:href>/dav/service-compass/service-compass-backup-20260721-030037.zip</d:href></d:response>
+            </d:multistatus>
+        "#;
+
+        assert_eq!(
+            obsolete_backup_names(response, 2),
+            vec![
+                "service-compass-backup-20260720-030022.zip",
+                "service-compass-backup-20260719-030042.zip",
+            ]
+        );
+    }
+
+    #[test]
+    fn ignores_duplicate_and_invalid_webdav_entries() {
+        let response = r#"
+            <d:href>/dav/service-compass/service-compass-backup-20260722-030059.zip</d:href>
+            <d:displayname>service-compass-backup-20260722-030059.zip</d:displayname>
+            <d:href>/dav/service-compass/service-compass-backup-invalid.zip</d:href>
+        "#;
+
+        assert!(obsolete_backup_names(response, 1).is_empty());
+        assert!(valid_backup_filename(
+            "service-compass-backup-20260722-030059.zip"
+        ));
+        assert!(!valid_backup_filename(
+            "service-compass-backup-20260722-030059.zip.bak"
+        ));
+        assert!(!valid_backup_filename("service-compass-backup-invalid.zip"));
+    }
 }
