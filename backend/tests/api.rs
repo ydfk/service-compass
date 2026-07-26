@@ -522,3 +522,72 @@ async fn notification_channel_with_bad_secret_does_not_break_list() {
     assert_eq!(payload[0]["configured"], false);
     assert_eq!(payload[0]["config"], serde_json::json!({}));
 }
+
+#[tokio::test]
+async fn services_can_be_updated_in_batch() {
+    let state = test_state().await;
+    sqlx::query(
+        "INSERT INTO groups (id, space_id, name, sort_order, created_at, updated_at) \
+         VALUES ('batch-group', '00000000-0000-0000-0000-000000000001', '批量分组', 1, 'now', 'now')",
+    )
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    for service_id in ["batch-service-a", "batch-service-b"] {
+        sqlx::query(
+            "INSERT INTO services (id, group_id, name, created_at, updated_at) \
+             VALUES (?, '00000000-0000-0000-0000-000000000000', ?, 'now', 'now')",
+        )
+        .bind(service_id)
+        .bind(service_id)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO monitors (id, service_id, name, monitor_type, created_at, updated_at) \
+         VALUES ('batch-monitor', 'batch-service-a', '批量监控', 'http', 'now', 'now')",
+    )
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO notification_channels (id, name, channel_type, enabled, config_secret, created_at, updated_at) \
+         VALUES ('batch-channel', '批量通道', 'webhook', true, 'secret', 'now', 'now')",
+    )
+    .execute(&state.pool)
+    .await
+    .unwrap();
+
+    let app = app(state.clone(), Path::new("missing"));
+    let token = login_token(&app).await;
+    let response = app
+        .oneshot(
+            Request::post("/api/services/batch")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"ids":["batch-service-a","batch-service-b"],"group_id":"batch-group","enabled":false,"status_notify_enabled":true,"status_notification_channel_ids":["batch-channel"]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let updated: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM services WHERE group_id = 'batch-group' AND enabled = 0",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    let rules: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM notification_rules \
+         WHERE monitor_id = 'batch-monitor' AND channel_id = 'batch-channel' AND enabled = 1",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!(updated, 2);
+    assert_eq!(rules, 1);
+}

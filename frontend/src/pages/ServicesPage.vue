@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { Copy, Edit, Plus, Trash } from '@vicons/tabler'
+import { useMediaQuery } from '@vueuse/core'
 import {
   NButton,
   NCard,
+  NCheckbox,
   NDataTable,
   NForm,
   NFormItem,
@@ -12,6 +14,7 @@ import {
   NModal,
   NSelect,
   NSpace,
+  NTag,
   useDialog,
   useMessage,
   type DataTableColumns,
@@ -22,7 +25,9 @@ import { useRoute } from 'vue-router'
 import { groupsApi, type GroupInput, type SpaceInput } from '../api/groups'
 import { monitorsApi } from '../api/monitors'
 import { servicesApi } from '../api/services'
+import ServiceBatchEditorModal from '../components/ServiceBatchEditorModal.vue'
 import ServiceEditorModal from '../components/ServiceEditorModal.vue'
+import ServiceMobileList from '../components/ServiceMobileList.vue'
 import StatusBadge from '../components/StatusBadge.vue'
 import type { Group, Monitor, MonitorInput, Service, ServiceInput, Space, Status } from '../types'
 import {
@@ -36,6 +41,7 @@ import {
   serviceToInput,
   validateServiceDraft,
 } from '../utils/serviceForms'
+import { resolveServiceNotificationState, resolveServiceStatus } from '../utils/serviceStatus'
 const spaces = ref<Space[]>([])
 const groups = ref<Group[]>([])
 const services = ref<Service[]>([])
@@ -44,6 +50,7 @@ const loading = ref(false)
 const groupModal = ref(false)
 const spaceModal = ref(false)
 const serviceModal = ref(false)
+const batchModal = ref(false)
 const editingSpace = ref<Space | null>(null)
 const editingGroup = ref<Group | null>(null)
 const editingService = ref<Service | null>(null)
@@ -53,6 +60,7 @@ const search = ref('')
 const selectedSpaceId = ref('')
 const selectedGroupId = ref('')
 const selectedStatus = ref<Status | ''>('')
+const selectedServiceIds = ref<string[]>([])
 const groupForm = ref<GroupInput>({ name: '', description: '', sort_order: 0 })
 const spaceForm = ref<SpaceInput>({ name: '', description: '', sort_order: 0 })
 const serviceForm = ref<ServiceInput>(emptyService())
@@ -60,6 +68,7 @@ const httpMonitor = ref<MonitorInput>(emptyHttpMonitor())
 const message = useMessage()
 const dialog = useDialog()
 const route = useRoute()
+const mobile = useMediaQuery('(max-width: 760px)')
 const tablePagination = reactive<PaginationProps>({
   pageSize: 20,
   pageSizes: [20, 50, 100],
@@ -105,6 +114,16 @@ const groupOptions = computed(() => [
     value: item.id,
   })),
 ])
+const allFilteredSelected = computed(
+  () =>
+    filteredServices.value.length > 0 &&
+    filteredServices.value.every((service) => selectedServiceIds.value.includes(service.id)),
+)
+const someFilteredSelected = computed(
+  () =>
+    !allFilteredSelected.value &&
+    filteredServices.value.some((service) => selectedServiceIds.value.includes(service.id)),
+)
 const statusOptions = [
   { label: '全部状态', value: '' },
   { label: '在线', value: 'up' },
@@ -114,6 +133,7 @@ const statusOptions = [
 ]
 
 const columns: DataTableColumns<Service> = [
+  { type: 'selection' },
   {
     title: '状态',
     key: 'status',
@@ -144,6 +164,11 @@ const columns: DataTableColumns<Service> = [
       monitors.value.some((item) => item.service_id === row.id && item.enabled)
         ? '已启用'
         : '未启用',
+  },
+  {
+    title: '通知',
+    key: 'notification',
+    render: (row) => notificationTag(row),
   },
   {
     title: '操作',
@@ -187,14 +212,20 @@ function groupScope(groupId: string) {
 }
 
 function serviceStatus(service: Service): Status {
-  const related = monitors.value.filter(
-    (item) => item.service_id === service.id && item.enabled && item.monitor_type !== 'cert',
-  )
-  if (related.length === 0) return 'unknown'
-  return (
-    (['down', 'warning', 'unknown', 'up'] as Status[]).find((status) =>
-      related.some((item) => item.current_status === status),
-    ) || 'unknown'
+  return resolveServiceStatus(monitors.value, service.id)
+}
+
+function serviceNotificationState(service: Service) {
+  return resolveServiceNotificationState(monitors.value, service.id)
+}
+
+function notificationTag(service: Service) {
+  const state = serviceNotificationState(service)
+  const label = state === 'enabled' ? '已开启' : state === 'disabled' ? '未开启' : '无监控'
+  return h(
+    NTag,
+    { size: 'small', type: state === 'enabled' ? 'success' : 'default', bordered: false },
+    { default: () => label },
   )
 }
 
@@ -245,6 +276,27 @@ async function load() {
   } finally {
     loading.value = false
   }
+}
+
+function toggleFilteredSelection(checked: boolean) {
+  const filteredIds = filteredServices.value.map((service) => service.id)
+  if (checked) {
+    selectedServiceIds.value = [...new Set([...selectedServiceIds.value, ...filteredIds])]
+    return
+  }
+  const filteredIdSet = new Set(filteredIds)
+  selectedServiceIds.value = selectedServiceIds.value.filter((id) => !filteredIdSet.has(id))
+}
+
+function openBatchEditor() {
+  if (selectedServiceIds.value.length === 0) return
+  batchModal.value = true
+}
+
+async function handleBatchSaved(updated: number) {
+  selectedServiceIds.value = []
+  message.success(`已更新 ${updated} 个服务`)
+  await load()
 }
 
 function openSpace(space?: Space) {
@@ -384,7 +436,7 @@ onMounted(async () => {
 </script>
 
 <template>
-  <header class="page-header"><div><p>SERVICE CATALOG</p><h1>服务</h1><span>服务是核心；Docker 关联和监控均可选。</span></div><NSpace><NButton @click="openSpace()">新建空间</NButton><NButton @click="openGroup()">新建分组</NButton><NButton type="primary" @click="openService()"><template #icon><NIcon :component="Plus" /></template>添加服务</NButton></NSpace></header>
+  <header class="page-header"><div><p>SERVICE CATALOG</p><h1>服务</h1><span>服务是核心；Docker 关联和监控均可选。</span></div><NSpace class="header-actions"><NButton @click="openSpace()">新建空间</NButton><NButton @click="openGroup()">新建分组</NButton><NButton type="primary" @click="openService()"><template #icon><NIcon :component="Plus" /></template>添加服务</NButton></NSpace></header>
   <section v-if="spaces.length" class="relation-board">
     <NCard
       v-for="space in spaces"
@@ -427,12 +479,52 @@ onMounted(async () => {
       <NButton secondary @click="clearFilters">清除筛选</NButton>
     </NSpace>
   </NCard>
+  <NCard class="batch-toolbar" size="small">
+    <div class="batch-selection">
+      <NCheckbox
+        :checked="allFilteredSelected"
+        :indeterminate="someFilteredSelected"
+        @update:checked="toggleFilteredSelection"
+      >
+        全选当前结果
+      </NCheckbox>
+      <span>已选 {{ selectedServiceIds.length }} 项</span>
+    </div>
+    <NSpace>
+      <NButton v-if="selectedServiceIds.length" quaternary @click="selectedServiceIds = []">取消选择</NButton>
+      <NButton type="primary" secondary :disabled="selectedServiceIds.length === 0" @click="openBatchEditor">
+        批量修改
+      </NButton>
+    </NSpace>
+  </NCard>
   <NDataTable
+    v-if="!mobile"
+    v-model:checked-row-keys="selectedServiceIds"
     :columns="columns"
     :data="filteredServices"
     :loading="loading"
     :row-key="(row: Service) => row.id"
     :pagination="tablePagination"
+    :scroll-x="1180"
+  />
+  <ServiceMobileList
+    v-else
+    v-model:selected-ids="selectedServiceIds"
+    :services="filteredServices"
+    :monitors="monitors"
+    :groups="groups"
+    :spaces="spaces"
+    :loading="loading"
+    @edit="openService"
+    @clone="cloneService"
+    @remove="removeService"
+  />
+  <ServiceBatchEditorModal
+    v-model:show="batchModal"
+    :selected-ids="selectedServiceIds"
+    :groups="groups"
+    :spaces="spaces"
+    @saved="handleBatchSaved"
   />
   <NModal
     v-model:show="spaceModal"
@@ -488,6 +580,17 @@ onMounted(async () => {
 .filter-bar { width: 100%; }
 .filter-select { width: 12rem; }
 .filter-search { width: min(42rem, 100%); flex: 1 1 24rem; }
+.batch-toolbar { margin-bottom: 0.8rem; }
+.batch-toolbar :deep(.n-card__content) { display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
+.batch-selection { display: flex; align-items: center; gap: 0.9rem; }
+.batch-selection > span { color: var(--sc-muted); }
 .group-modal { width: min(28rem, calc(100vw - 1.5rem)); }
-@media (max-width: 760px) { .page-header { align-items: flex-start; flex-direction: column; } .filter-select, .filter-search { width: 100%; } }
+@media (max-width: 760px) {
+  .page-header { align-items: flex-start; flex-direction: column; gap: 1rem; }
+  .header-actions { width: 100%; }
+  .filter-select, .filter-search { width: 100%; }
+  .relation-board { grid-template-columns: 1fr; }
+  .batch-toolbar :deep(.n-card__content) { align-items: stretch; flex-direction: column; }
+  .batch-selection { justify-content: space-between; }
+}
 </style>

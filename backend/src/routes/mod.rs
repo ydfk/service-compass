@@ -7,6 +7,7 @@ pub mod maintenance;
 pub mod monitors;
 pub mod notifications;
 pub mod services;
+pub mod services_batch;
 pub mod settings;
 pub mod version;
 
@@ -67,6 +68,7 @@ pub fn protected() -> Router<AppState> {
         .merge(monitors::router())
         .merge(notifications::router())
         .merge(services::router())
+        .merge(services_batch::router())
         .merge(settings::router())
         .merge(version::router())
 }

@@ -7,12 +7,15 @@ import {
   FileText,
   HeartRateMonitor,
   Logout,
+  Menu2,
   Settings,
   Stack2,
 } from '@vicons/tabler'
 import { useMediaQuery } from '@vueuse/core'
 import {
   NButton,
+  NDrawer,
+  NDrawerContent,
   NIcon,
   NLayout,
   NLayoutContent,
@@ -21,7 +24,7 @@ import {
   NTag,
   type MenuOption,
 } from 'naive-ui'
-import { h, onMounted, ref } from 'vue'
+import { h, onMounted, ref, watch } from 'vue'
 import { RouterLink, RouterView, useRoute, useRouter } from 'vue-router'
 import { versionApi, type VersionInfo } from '../api/version'
 import ThemeToggle from '../components/ThemeToggle.vue'
@@ -31,6 +34,7 @@ const route = useRoute()
 const router = useRouter()
 const auth = useAuthStore()
 const mobile = useMediaQuery('(max-width: 760px)')
+const mobileMenu = ref(false)
 const version = ref<VersionInfo | null>(null)
 
 const menus: MenuOption[] = [
@@ -64,6 +68,13 @@ async function logout() {
   await router.replace('/login')
 }
 
+watch(
+  () => route.path,
+  () => {
+    mobileMenu.value = false
+  },
+)
+
 onMounted(async () => {
   try {
     version.value = await versionApi.get()
@@ -74,8 +85,8 @@ onMounted(async () => {
 </script>
 
 <template>
-  <NLayout has-sider class="admin-shell">
-    <NLayoutSider bordered :width="240" :collapsed-width="68" :collapsed="mobile" collapse-mode="width" :show-trigger="mobile ? false : 'bar'" class="sider">
+  <NLayout :has-sider="!mobile" class="admin-shell">
+    <NLayoutSider v-if="!mobile" bordered :width="240" collapse-mode="width" show-trigger="bar" class="sider">
       <RouterLink class="admin-brand" to="/"><img src="../assets/logo.svg" alt="" /><span>ServiceCompass<small>CONTROL DECK</small></span></RouterLink>
       <NMenu :value="route.path" :options="menus" />
       <div class="sider-footer">
@@ -86,8 +97,31 @@ onMounted(async () => {
         <NButton quaternary @click="logout"><template #icon><NIcon :component="Logout" /></template>退出登录</NButton>
       </div>
     </NLayoutSider>
+    <header v-if="mobile" class="mobile-toolbar">
+      <RouterLink class="mobile-brand" to="/"><img src="../assets/logo.svg" alt="" /><span>ServiceCompass</span></RouterLink>
+      <div class="mobile-tools">
+        <ThemeToggle />
+        <NButton quaternary circle aria-label="打开导航" @click="mobileMenu = true">
+          <template #icon><NIcon :component="Menu2" /></template>
+        </NButton>
+      </div>
+    </header>
+    <NDrawer v-model:show="mobileMenu" placement="left" :width="'min(19rem, calc(100vw - 2rem))'">
+      <NDrawerContent title="管理导航" closable>
+        <NMenu :value="route.path" :options="menus" />
+        <template #footer>
+          <div class="mobile-drawer-footer">
+            <a v-if="version?.update_available" class="update-link" :href="version.release_url || '#'" target="_blank" rel="noreferrer">
+              <NTag type="warning" size="small" :bordered="false">发现新版本 {{ version.latest_version }}</NTag>
+            </a>
+            <small>v{{ version?.current_version || '0.1.0' }} · © 2026 ServiceCompass</small>
+            <NButton secondary block @click="logout"><template #icon><NIcon :component="Logout" /></template>退出登录</NButton>
+          </div>
+        </template>
+      </NDrawerContent>
+    </NDrawer>
     <NLayoutContent class="admin-content">
-      <div class="top-tools"><ThemeToggle /></div>
+      <div v-if="!mobile" class="top-tools"><ThemeToggle /></div>
       <RouterView />
     </NLayoutContent>
   </NLayout>
@@ -105,5 +139,13 @@ onMounted(async () => {
 .update-link { text-decoration: none; }
 .admin-content { position: relative; margin-left: 240px; min-height: 100vh; padding: 2.5rem; background: var(--sc-bg); }
 .top-tools { position: absolute; top: 1rem; right: 1rem; z-index: 2; }
-@media (max-width: 760px) { .admin-content { margin-left: 68px; padding: 1.2rem; } }
+.mobile-toolbar { position: fixed; z-index: 6; top: 0; right: 0; left: 0; display: flex; height: 3.8rem; align-items: center; justify-content: space-between; padding: 0 0.8rem; border-bottom: 1px solid var(--sc-border); background: color-mix(in srgb, var(--sc-bg-soft) 92%, transparent); backdrop-filter: blur(16px); }
+.mobile-brand { display: flex; align-items: center; gap: 0.55rem; color: var(--sc-text); font-family: "IBM Plex Mono", monospace; font-size: 0.8rem; font-weight: 600; text-decoration: none; }
+.mobile-brand img { width: 2rem; }
+.mobile-tools { display: flex; align-items: center; gap: 0.25rem; }
+.mobile-drawer-footer { display: grid; width: 100%; gap: 0.7rem; }
+.mobile-drawer-footer small { color: var(--sc-subtle); font-family: "IBM Plex Mono", monospace; font-size: 0.66rem; }
+@media (max-width: 760px) {
+  .admin-content { margin-left: 0; padding: 5.1rem 0.85rem 1.5rem; }
+}
 </style>

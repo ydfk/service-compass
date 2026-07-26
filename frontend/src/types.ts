@@ -97,6 +97,14 @@ export interface ServiceInput {
   status_notification_channel_ids?: string[] | null
 }
 
+export interface ServiceBatchInput {
+  ids: string[]
+  group_id?: string
+  enabled?: boolean
+  status_notify_enabled?: boolean
+  status_notification_channel_ids?: string[]
+}
+
 export interface Monitor {
   id: string
   service_id?: string | null

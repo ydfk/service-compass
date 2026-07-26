@@ -60,6 +60,15 @@ pub struct ServiceInput {
     pub status_notification_channel_ids: Option<Vec<String>>,
 }
 
+#[derive(Deserialize)]
+pub struct ServiceBatchInput {
+    pub ids: Vec<String>,
+    pub group_id: Option<String>,
+    pub enabled: Option<bool>,
+    pub status_notify_enabled: Option<bool>,
+    pub status_notification_channel_ids: Option<Vec<String>>,
+}
+
 fn default_icon_type() -> String {
     "auto".into()
 }
