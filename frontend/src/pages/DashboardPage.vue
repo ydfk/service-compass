@@ -390,5 +390,10 @@ main { padding-top: 0.4rem; }
 .group-wrapper.draggable { cursor: grab; }
 .group-wrapper.draggable :deep(.group-section > header) { padding-left: 0.6rem; border-left: 2px solid rgb(96 165 250 / 45%); }
 .group-wrapper.dragging { opacity: 0.45; }
-@media (max-width: 760px) { .dashboard-shell { padding-inline: 0.8rem; } .topbar { align-items: flex-start; flex-direction: column; padding: 0.9rem 0; } .dashboard-search, .header-actions { width: 100%; max-width: none; } .header-actions { justify-content: flex-start; } }
+@media (max-width: 760px) {
+  .dashboard-shell { padding-inline: 0.8rem; }
+  .topbar { align-items: flex-start; flex-direction: column; padding: 0.9rem 0; }
+  .dashboard-search { width: 100%; max-width: none; min-width: 0; flex: 0 0 auto; }
+  .header-actions { width: 100%; max-width: none; justify-content: flex-start; }
+}
 </style>
