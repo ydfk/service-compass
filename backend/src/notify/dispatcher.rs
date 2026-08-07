@@ -5,7 +5,7 @@ use uuid::Uuid;
 use crate::{
     models::{monitor::MonitorRow, notification::NotificationEvent},
     monitor::CheckResult,
-    notify::{self, SendResult, policy},
+    notify::{self, SendResult, aggregation, policy},
     state::AppState,
 };
 
@@ -37,6 +37,11 @@ pub async fn dispatch(
     ) else {
         return;
     };
+    let aggregate_http = matches!(monitor.monitor_type.as_str(), "http" | "http_keyword")
+        && matches!(event_type, "monitor_down" | "monitor_recovery");
+    if aggregate_http {
+        aggregation::cancel_opposite(state, &monitor.id, event_type).await;
+    }
     let targets = sqlx::query_as::<_, DeliveryTarget>(
         "SELECT c.id AS channel_id, c.channel_type, c.config_secret, r.cooldown_sec, \
          r.notify_on_down, r.notify_on_recovery, r.notify_on_warning \
@@ -53,6 +58,11 @@ pub async fn dispatch(
     if targets.is_empty() {
         return;
     }
+    let aggregation_window_sec = if aggregate_http {
+        policy::setting_i64(state, "notification_http_aggregation_window_sec", 120).await
+    } else {
+        0
+    };
     let client = reqwest::Client::new();
     let mut event = None;
     let group_burst_settings = if event_type == "monitor_down" {
@@ -89,6 +99,38 @@ pub async fn dispatch(
         {
             continue;
         }
+        let config = state
+            .secrets
+            .decrypt(&target.config_secret)
+            .ok()
+            .and_then(|value| serde_json::from_str(&value).ok());
+        let Some(config) = config else {
+            tracing::warn!(channel_id = %target.channel_id, "通知配置解密失败");
+            record_delivery(
+                state,
+                monitor,
+                Some(&target.channel_id),
+                event_type,
+                None,
+                Some("通知配置解密失败".into()),
+            )
+            .await;
+            continue;
+        };
+        if !channel_allows_service(&config, monitor.service_id.as_deref()) {
+            continue;
+        }
+        if aggregation_window_sec > 0 {
+            aggregation::enqueue(
+                state,
+                &monitor.id,
+                &target.channel_id,
+                event_type,
+                aggregation_window_sec,
+            )
+            .await;
+            continue;
+        }
         if let Some((limit, window_sec)) = group_burst_settings
             && policy::group_burst_limited(
                 state,
@@ -104,27 +146,6 @@ pub async fn dispatch(
                 channel_id = %target.channel_id,
                 "同一分组告警风暴限流中，跳过发送"
             );
-            continue;
-        }
-        let config = state
-            .secrets
-            .decrypt(&target.config_secret)
-            .ok()
-            .and_then(|value| serde_json::from_str(&value).ok());
-        let Some(config) = config else {
-            tracing::warn!(channel_id = %target.channel_id, "通知配置解密失败");
-            record_delivery(
-                state,
-                monitor,
-                Some(&target),
-                event_type,
-                None,
-                Some("通知配置解密失败".into()),
-            )
-            .await;
-            continue;
-        };
-        if !channel_allows_service(&config, monitor.service_id.as_deref()) {
             continue;
         }
         if event.is_none() {
@@ -163,7 +184,7 @@ pub async fn dispatch(
                 record_delivery(
                     state,
                     monitor,
-                    Some(&target),
+                    Some(&target.channel_id),
                     event_type,
                     Some(result),
                     None,
@@ -181,7 +202,7 @@ pub async fn dispatch(
                 record_delivery(
                     state,
                     monitor,
-                    Some(&target),
+                    Some(&target.channel_id),
                     event_type,
                     result,
                     Some(message),
@@ -192,7 +213,7 @@ pub async fn dispatch(
     }
 }
 
-fn default_message(status: &str) -> String {
+pub(super) fn default_message(status: &str) -> String {
     match status {
         "up" => "healthy",
         "warning" => "warning",
@@ -202,7 +223,7 @@ fn default_message(status: &str) -> String {
     .into()
 }
 
-fn check_label(monitor: &MonitorRow) -> &'static str {
+pub(super) fn check_label(monitor: &MonitorRow) -> &'static str {
     match monitor.monitor_type.as_str() {
         "http" => "HTTP",
         "http_keyword" => "HTTP 关键字",
@@ -223,10 +244,10 @@ fn enabled_for(target: &DeliveryTarget, event_type: &str) -> bool {
     }
 }
 
-async fn record_delivery(
+pub(super) async fn record_delivery(
     state: &AppState,
     monitor: &MonitorRow,
-    target: Option<&DeliveryTarget>,
+    channel_id: Option<&str>,
     event_type: &str,
     result: Option<SendResult>,
     error_message: Option<String>,
@@ -251,7 +272,7 @@ async fn record_delivery(
     )
     .bind(Uuid::new_v4().to_string())
     .bind(&monitor.id)
-    .bind(target.map(|item| &item.channel_id))
+    .bind(channel_id)
     .bind(event_type)
     .bind(success)
     .bind(request_method)
@@ -267,9 +288,12 @@ async fn record_delivery(
     .bind(Utc::now().to_rfc3339())
     .execute(&state.pool)
     .await;
+    if success && let Some(channel_id) = channel_id {
+        policy::update_open_event(state, &monitor.id, channel_id, event_type).await;
+    }
 }
 
-async fn load_service(
+pub(super) async fn load_service(
     state: &AppState,
     monitor: &MonitorRow,
 ) -> Option<(String, Option<String>, Option<String>)> {
@@ -286,7 +310,7 @@ async fn load_service(
     .flatten()
 }
 
-fn channel_allows_service(config: &serde_json::Value, service_id: Option<&str>) -> bool {
+pub(super) fn channel_allows_service(config: &serde_json::Value, service_id: Option<&str>) -> bool {
     let Some(service_ids) = config
         .get("service_ids")
         .and_then(serde_json::Value::as_array)

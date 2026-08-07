@@ -1,4 +1,10 @@
-use std::{path::Path, sync::Arc};
+use std::{
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use axum::{
     body::{Body, to_bytes},
@@ -65,6 +71,37 @@ async fn login_cookie(app: &axum::Router) -> String {
         .next()
         .unwrap()
         .to_owned()
+}
+
+async fn webhook_counter() -> (String, Arc<AtomicUsize>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let count = Arc::new(AtomicUsize::new(0));
+    let handler_count = Arc::clone(&count);
+    let router = axum::Router::new().route(
+        "/",
+        axum::routing::post(move || {
+            let count = Arc::clone(&handler_count);
+            async move {
+                count.fetch_add(1, Ordering::SeqCst);
+                StatusCode::OK
+            }
+        }),
+    );
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    (format!("http://{address}/"), count)
+}
+
+async fn wait_for_webhook_count(count: &AtomicUsize, expected: usize) {
+    for _ in 0..50 {
+        if count.load(Ordering::SeqCst) >= expected {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("等待聚合 Webhook 超时");
 }
 
 #[tokio::test]
@@ -257,6 +294,171 @@ async fn settings_include_notification_noise_controls() {
     assert_eq!(settings["notification_failure_threshold"], 2);
     assert_eq!(settings["notification_group_burst_limit"], 3);
     assert_eq!(settings["notification_group_burst_window_sec"], 120);
+    assert_eq!(settings["notification_http_aggregation_window_sec"], 120);
+    assert_eq!(settings["notification_http_aggregation_threshold"], 2);
+}
+
+#[tokio::test]
+async fn http_notifications_are_aggregated_for_down_and_recovery() {
+    let state = test_state().await;
+    let (webhook_url, webhook_count) = webhook_counter().await;
+    let config = state
+        .secrets
+        .encrypt(&serde_json::json!({ "url": webhook_url }).to_string())
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO notification_channels \
+         (id, name, channel_type, enabled, config_secret, created_at, updated_at) \
+         VALUES ('aggregate-channel', '聚合测试', 'webhook', 1, ?, 'now', 'now')",
+    )
+    .bind(config)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    for suffix in ["a", "b"] {
+        let service_id = format!("aggregate-service-{suffix}");
+        let monitor_id = format!("aggregate-monitor-{suffix}");
+        sqlx::query(
+            "INSERT INTO services (id, group_id, name, created_at, updated_at) \
+             VALUES (?, '00000000-0000-0000-0000-000000000000', ?, 'now', 'now')",
+        )
+        .bind(&service_id)
+        .bind(format!("聚合服务 {suffix}"))
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO monitors (id, service_id, name, monitor_type, target_url, created_at, updated_at) \
+             VALUES (?, ?, ?, 'http', 'https://example.com', 'now', 'now')",
+        )
+        .bind(&monitor_id)
+        .bind(&service_id)
+        .bind(format!("聚合监控 {suffix}"))
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO monitor_states \
+             (monitor_id, current_status, previous_status, consecutive_failures, last_checked_at, \
+              last_error, updated_at) VALUES (?, 'down', 'up', 2, 'now', '连接失败', 'now')",
+        )
+        .bind(&monitor_id)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO notification_rules \
+             (id, monitor_id, channel_id, enabled, created_at, updated_at) \
+             VALUES (?, ?, 'aggregate-channel', 1, 'now', 'now')",
+        )
+        .bind(format!("aggregate-rule-{suffix}"))
+        .bind(&monitor_id)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        service_compass_backend::notify::aggregation::enqueue(
+            &state,
+            &monitor_id,
+            "aggregate-channel",
+            "monitor_down",
+            1,
+        )
+        .await;
+    }
+
+    service_compass_backend::notify::aggregation::start(state.clone());
+    wait_for_webhook_count(&webhook_count, 1).await;
+    let down_deliveries: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM notification_deliveries WHERE event_type = 'monitor_down' AND success = 1",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    let open_events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM notification_open_events")
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(down_deliveries, 1);
+    assert_eq!(open_events, 2);
+
+    sqlx::query(
+        "UPDATE monitor_states SET current_status = 'up', previous_status = 'down', \
+         consecutive_failures = 0, last_error = NULL, updated_at = 'now' \
+         WHERE monitor_id LIKE 'aggregate-monitor-%'",
+    )
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    for suffix in ["a", "b"] {
+        service_compass_backend::notify::aggregation::enqueue(
+            &state,
+            &format!("aggregate-monitor-{suffix}"),
+            "aggregate-channel",
+            "monitor_recovery",
+            1,
+        )
+        .await;
+    }
+    wait_for_webhook_count(&webhook_count, 2).await;
+    let recovery_deliveries: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM notification_deliveries WHERE event_type = 'monitor_recovery' AND success = 1",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    let open_events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM notification_open_events")
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(recovery_deliveries, 1);
+    assert_eq!(open_events, 0);
+
+    sqlx::query(
+        "UPDATE monitor_states SET current_status = 'down', previous_status = 'up', \
+         consecutive_failures = 2, last_error = '单服务故障', updated_at = 'now' \
+         WHERE monitor_id = 'aggregate-monitor-a'",
+    )
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    service_compass_backend::notify::aggregation::enqueue(
+        &state,
+        "aggregate-monitor-a",
+        "aggregate-channel",
+        "monitor_down",
+        1,
+    )
+    .await;
+    wait_for_webhook_count(&webhook_count, 3).await;
+    let down_deliveries: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM notification_deliveries WHERE event_type = 'monitor_down' AND success = 1",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!(down_deliveries, 2);
+
+    service_compass_backend::notify::aggregation::enqueue(
+        &state,
+        "aggregate-monitor-b",
+        "aggregate-channel",
+        "monitor_down",
+        60,
+    )
+    .await;
+    service_compass_backend::notify::aggregation::cancel_opposite(
+        &state,
+        "aggregate-monitor-b",
+        "monitor_recovery",
+    )
+    .await;
+    let pending: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM notification_pending_events WHERE monitor_id = 'aggregate-monitor-b'",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!(pending, 0);
 }
 
 #[tokio::test]
@@ -394,6 +596,81 @@ async fn service_can_be_created_without_urls() {
     assert!(payload["public_url"].is_null());
     assert!(payload["local_url"].is_null());
     assert!(payload.get("preferred_url_mode").is_none());
+}
+
+#[tokio::test]
+async fn service_urls_must_be_unique_within_the_same_group() {
+    let state = test_state().await;
+    for group_id in ["duplicate-group", "other-group"] {
+        sqlx::query(
+            "INSERT INTO groups (id, space_id, name, sort_order, created_at, updated_at) \
+             VALUES (?, '00000000-0000-0000-0000-000000000001', ?, 1, 'now', 'now')",
+        )
+        .bind(group_id)
+        .bind(group_id)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO services (id, group_id, name, public_url, created_at, updated_at) \
+         VALUES ('existing-service', 'duplicate-group', '已有服务', 'https://example.com', 'now', 'now')",
+    )
+    .execute(&state.pool)
+    .await
+    .unwrap();
+
+    let app = app(state, Path::new("missing"));
+    let token = login_token(&app).await;
+    let duplicate = app
+        .clone()
+        .oneshot(
+            Request::post("/api/services")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"group_id":"duplicate-group","name":"重复服务","local_url":"https://EXAMPLE.com/","icon_type":"initial","create_monitor":false}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(duplicate.status(), StatusCode::BAD_REQUEST);
+    let body = to_bytes(duplicate.into_body(), 4096).await.unwrap();
+    let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        payload["error"]["message"],
+        "内网地址与同一空间和分组内的服务「已有服务」的外网地址重复"
+    );
+
+    let other_group = app
+        .clone()
+        .oneshot(
+            Request::post("/api/services")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"group_id":"other-group","name":"其他分组服务","local_url":"https://example.com/","icon_type":"initial","create_monitor":false}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(other_group.status(), StatusCode::OK);
+
+    let update_self = app
+        .oneshot(
+            Request::put("/api/services/existing-service")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"group_id":"duplicate-group","name":"已有服务","public_url":"https://example.com/","icon_type":"initial","create_monitor":false}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(update_self.status(), StatusCode::OK);
 }
 
 #[tokio::test]

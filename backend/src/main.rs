@@ -26,6 +26,7 @@ async fn main() -> anyhow::Result<()> {
     service_compass_backend::logs::set_retention_days(log_retention_days)?;
     let state = AppState::new(pool, Arc::clone(&config))?;
     service_compass_backend::monitor::scheduler::start(state.clone());
+    service_compass_backend::notify::aggregation::start(state.clone());
     maintenance::backup::start_scheduler(state.clone());
     let router = app(state, &config.static_dir);
     let listener = tokio::net::TcpListener::bind(&config.bind).await?;

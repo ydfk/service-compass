@@ -31,7 +31,14 @@ import IconPicker from './IconPicker.vue'
 import MonitorForm from './MonitorForm.vue'
 import { UNGROUPED_ID } from '../utils/serviceForms'
 
-const props = defineProps<{ groups: Group[]; spaces: Space[]; editing: boolean; title?: string }>()
+const props = defineProps<{
+  groups: Group[]
+  spaces: Space[]
+  editing: boolean
+  title?: string
+  publicUrlWarning?: string
+  localUrlWarning?: string
+}>()
 const emit = defineEmits<{ save: []; 'group-created': [group: Group] }>()
 const show = defineModel<boolean>('show', { required: true })
 const form = defineModel<ServiceInput>('form', { required: true })
@@ -250,8 +257,16 @@ function applyDefaultNotification() {
     <NForm label-placement="top" size="small">
       <div class="form-grid">
         <NFormItem label="服务名称" class="span-2"><NInput v-model:value="form.name" placeholder="例如：Home Assistant" /></NFormItem>
-        <NFormItem label="外网地址（可选）"><NInput v-model:value="form.public_url" placeholder="https://service.example.com" /></NFormItem>
-        <NFormItem label="内网地址（可选）"><NInput v-model:value="form.local_url" placeholder="http://192.168.1.10:8080" /></NFormItem>
+        <NFormItem
+          label="外网地址（可选）"
+          :validation-status="publicUrlWarning ? 'warning' : undefined"
+          :feedback="publicUrlWarning"
+        ><NInput v-model:value="form.public_url" placeholder="https://service.example.com" /></NFormItem>
+        <NFormItem
+          label="内网地址（可选）"
+          :validation-status="localUrlWarning ? 'warning' : undefined"
+          :feedback="localUrlWarning"
+        ><NInput v-model:value="form.local_url" placeholder="http://192.168.1.10:8080" /></NFormItem>
         <NFormItem label="空间 / 分组（可选）">
           <div class="select-with-action">
             <NSelect v-model:value="form.group_id" :options="groupOptions" placeholder="选择分组或保持未分组" />

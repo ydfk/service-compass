@@ -2,6 +2,11 @@ import type { Monitor, MonitorInput, Service, ServiceInput } from '../types'
 
 export const UNGROUPED_ID = '00000000-0000-0000-0000-000000000000'
 
+export interface ServiceAddressWarnings {
+  localUrl?: string
+  publicUrl?: string
+}
+
 export function emptyService(): ServiceInput {
   return {
     group_id: '',
@@ -206,6 +211,59 @@ export function validateServiceDraft(input: ServiceInput, monitor: MonitorInput)
     return '开启状态通知时必须选择通知通道'
   }
   return null
+}
+
+export function findServiceAddressWarnings(
+  input: ServiceInput,
+  services: Service[],
+  currentServiceId?: string,
+): ServiceAddressWarnings {
+  const publicUrl = normalizeServiceAddress(input.public_url)
+  const localUrl = normalizeServiceAddress(input.local_url)
+  const warnings: ServiceAddressWarnings = {}
+
+  if (publicUrl && publicUrl === localUrl) {
+    warnings.publicUrl = '外网地址与当前服务的内网地址重复'
+    warnings.localUrl = '内网地址与当前服务的外网地址重复'
+    return warnings
+  }
+
+  const groupId = input.group_id?.trim() || UNGROUPED_ID
+  const scopedServices = services.filter(
+    (service) => service.group_id === groupId && service.id !== currentServiceId,
+  )
+  warnings.publicUrl = findDuplicateAddress('外网地址', publicUrl, scopedServices)
+  warnings.localUrl = findDuplicateAddress('内网地址', localUrl, scopedServices)
+  return warnings
+}
+
+function findDuplicateAddress(
+  inputLabel: string,
+  inputUrl: string | undefined,
+  services: Service[],
+) {
+  if (!inputUrl) return undefined
+  for (const service of services) {
+    const existingAddresses = [
+      ['内网地址', normalizeServiceAddress(service.local_url)],
+      ['外网地址', normalizeServiceAddress(service.public_url)],
+    ] as const
+    const duplicate = existingAddresses.find(([, address]) => address === inputUrl)
+    if (duplicate) {
+      return `${inputLabel}与同一空间和分组内的服务「${service.name}」的${duplicate[0]}重复`
+    }
+  }
+  return undefined
+}
+
+function normalizeServiceAddress(value?: string | null) {
+  const trimmed = value?.trim()
+  if (!trimmed || trimmed === 'http://' || trimmed === 'https://') return undefined
+  try {
+    return new URL(trimmed).toString()
+  } catch {
+    return trimmed
+  }
 }
 
 function cleanUrl(value?: string | null) {

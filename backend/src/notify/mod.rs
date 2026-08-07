@@ -1,3 +1,4 @@
+pub mod aggregation;
 pub mod bark;
 pub mod dispatcher;
 pub mod policy;

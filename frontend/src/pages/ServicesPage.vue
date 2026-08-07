@@ -34,6 +34,7 @@ import {
   cleanServiceInput,
   emptyHttpMonitor,
   emptyService,
+  findServiceAddressWarnings,
   monitorToInput,
   serviceCertMonitor,
   serviceDockerMonitor,
@@ -131,6 +132,9 @@ const statusOptions = [
   { label: '告警', value: 'warning' },
   { label: '未知', value: 'unknown' },
 ]
+const serviceAddressWarnings = computed(() =>
+  findServiceAddressWarnings(serviceForm.value, services.value, editingService.value?.id),
+)
 
 const columns: DataTableColumns<Service> = [
   { type: 'selection' },
@@ -377,12 +381,19 @@ function cloneService(service: Service) {
 async function saveService() {
   const validation = validateServiceDraft(serviceForm.value, httpMonitor.value)
   if (validation) return message.warning(validation)
+  const duplicateWarning =
+    serviceAddressWarnings.value.publicUrl || serviceAddressWarnings.value.localUrl
+  if (duplicateWarning) return message.warning(duplicateWarning)
   const input = {
     ...cleanServiceInput(serviceForm.value),
     monitor: serviceForm.value.create_monitor ? httpMonitor.value : null,
   }
-  if (editingService.value) await servicesApi.update(editingService.value.id, input)
-  else await servicesApi.create(input)
+  try {
+    if (editingService.value) await servicesApi.update(editingService.value.id, input)
+    else await servicesApi.create(input)
+  } catch (error) {
+    return message.error(error instanceof Error ? error.message : '服务保存失败')
+  }
   serviceModal.value = false
   message.success('服务、Docker 关联与监控设置已保存')
   await load()
@@ -555,7 +566,7 @@ onMounted(async () => {
       <NButton type="primary" block @click="saveGroup">保存分组</NButton>
     </NForm>
   </NModal>
-  <ServiceEditorModal v-model:show="serviceModal" v-model:form="serviceForm" v-model:monitor="httpMonitor" :groups="groups" :spaces="spaces" :editing="Boolean(editingService)" :title="serviceEditorTitle" @group-created="addGroup" @save="saveService" />
+  <ServiceEditorModal v-model:show="serviceModal" v-model:form="serviceForm" v-model:monitor="httpMonitor" :groups="groups" :spaces="spaces" :editing="Boolean(editingService)" :title="serviceEditorTitle" :public-url-warning="serviceAddressWarnings.publicUrl" :local-url-warning="serviceAddressWarnings.localUrl" @group-created="addGroup" @save="saveService" />
 </template>
 
 <style scoped>

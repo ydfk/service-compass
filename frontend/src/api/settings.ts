@@ -9,6 +9,8 @@ export interface SettingsPayload {
   notification_failure_threshold: number
   notification_group_burst_limit: number
   notification_group_burst_window_sec: number
+  notification_http_aggregation_window_sec: number
+  notification_http_aggregation_threshold: number
   dashboard_refresh_interval_sec: number
   anonymous_access_cidrs: string
   timezone?: string

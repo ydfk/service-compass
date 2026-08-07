@@ -44,6 +44,9 @@ pub async fn has_open_event(
     channel_id: &str,
     event_type: &str,
 ) -> bool {
+    if tracked_open_event(state, monitor_id, channel_id, Some(event_type)).await {
+        return true;
+    }
     let row: Result<(Option<String>, Option<String>), _> = sqlx::query_as(
         "SELECT \
             MAX(CASE WHEN event_type = ? THEN delivered_at END), \
@@ -66,6 +69,9 @@ pub async fn should_send_recovery(
     channel_id: &str,
     previous: &str,
 ) -> bool {
+    if tracked_open_event(state, monitor_id, channel_id, None).await {
+        return true;
+    }
     if matches!(previous, "down" | "warning") {
         return has_open_alert(state, monitor_id, channel_id).await;
     }
@@ -89,6 +95,66 @@ pub async fn should_send_recovery(
                     alert_at.is_some_and(|alert_at| failed_at > alert_at) && failed_at >= cutoff
                 })
         })
+}
+
+pub async fn update_open_event(
+    state: &AppState,
+    monitor_id: &str,
+    channel_id: &str,
+    event_type: &str,
+) {
+    let result = if event_type == "monitor_recovery" {
+        sqlx::query("DELETE FROM notification_open_events WHERE monitor_id = ? AND channel_id = ?")
+            .bind(monitor_id)
+            .bind(channel_id)
+            .execute(&state.pool)
+            .await
+    } else if matches!(event_type, "monitor_down" | "monitor_warning") {
+        sqlx::query(
+            "INSERT INTO notification_open_events (monitor_id, channel_id, event_type, opened_at) \
+             VALUES (?, ?, ?, ?) ON CONFLICT(monitor_id, channel_id) DO UPDATE SET \
+             event_type = excluded.event_type, opened_at = excluded.opened_at",
+        )
+        .bind(monitor_id)
+        .bind(channel_id)
+        .bind(event_type)
+        .bind(Utc::now().to_rfc3339())
+        .execute(&state.pool)
+        .await
+    } else {
+        return;
+    };
+    if let Err(error) = result {
+        tracing::warn!(monitor_id, channel_id, ?error, "更新通知事件状态失败");
+    }
+}
+
+async fn tracked_open_event(
+    state: &AppState,
+    monitor_id: &str,
+    channel_id: &str,
+    event_type: Option<&str>,
+) -> bool {
+    let count = if let Some(event_type) = event_type {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM notification_open_events \
+             WHERE monitor_id = ? AND channel_id = ? AND event_type = ?",
+        )
+        .bind(monitor_id)
+        .bind(channel_id)
+        .bind(event_type)
+        .fetch_one(&state.pool)
+        .await
+    } else {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM notification_open_events WHERE monitor_id = ? AND channel_id = ?",
+        )
+        .bind(monitor_id)
+        .bind(channel_id)
+        .fetch_one(&state.pool)
+        .await
+    };
+    count.unwrap_or(0) > 0
 }
 
 pub async fn group_burst_limited(

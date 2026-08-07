@@ -24,6 +24,10 @@ struct SettingsInput {
     notification_group_burst_limit: i64,
     #[serde(default = "default_notification_group_burst_window")]
     notification_group_burst_window_sec: i64,
+    #[serde(default = "default_notification_http_aggregation_window")]
+    notification_http_aggregation_window_sec: i64,
+    #[serde(default = "default_notification_http_aggregation_threshold")]
+    notification_http_aggregation_threshold: i64,
     #[serde(default = "default_dashboard_refresh_interval")]
     dashboard_refresh_interval_sec: i64,
     #[serde(default = "default_anonymous_access_cidrs")]
@@ -54,6 +58,14 @@ const fn default_notification_group_burst_window() -> i64 {
     120
 }
 
+const fn default_notification_http_aggregation_window() -> i64 {
+    120
+}
+
+const fn default_notification_http_aggregation_threshold() -> i64 {
+    2
+}
+
 fn default_anonymous_access_cidrs() -> String {
     access::DEFAULT_ANONYMOUS_CIDRS.to_owned()
 }
@@ -75,6 +87,10 @@ async fn get_settings(State(state): State<AppState>) -> AppResult<Json<serde_jso
         setting_i64(&state, "notification_group_burst_limit", 3).await?;
     let notification_group_burst_window_sec =
         setting_i64(&state, "notification_group_burst_window_sec", 120).await?;
+    let notification_http_aggregation_window_sec =
+        setting_i64(&state, "notification_http_aggregation_window_sec", 120).await?;
+    let notification_http_aggregation_threshold =
+        setting_i64(&state, "notification_http_aggregation_threshold", 2).await?;
     let dashboard_refresh_interval_sec =
         setting_i64(&state, "dashboard_refresh_interval_sec", 30).await?;
     let anonymous_access_cidrs = setting_string(
@@ -92,6 +108,8 @@ async fn get_settings(State(state): State<AppState>) -> AppResult<Json<serde_jso
         "notification_failure_threshold": notification_failure_threshold,
         "notification_group_burst_limit": notification_group_burst_limit,
         "notification_group_burst_window_sec": notification_group_burst_window_sec,
+        "notification_http_aggregation_window_sec": notification_http_aggregation_window_sec,
+        "notification_http_aggregation_threshold": notification_http_aggregation_threshold,
         "dashboard_refresh_interval_sec": dashboard_refresh_interval_sec,
         "anonymous_access_cidrs": anonymous_access_cidrs,
         "timezone": crate::time::configured_timezone()
@@ -142,6 +160,16 @@ async fn update_settings(
             "同分组告警统计窗口必须在 10 到 3600 秒之间".into(),
         ));
     }
+    if !(0..=3600).contains(&input.notification_http_aggregation_window_sec) {
+        return Err(AppError::Validation(
+            "HTTP 通知聚合窗口必须在 0 到 3600 秒之间".into(),
+        ));
+    }
+    if !(2..=100).contains(&input.notification_http_aggregation_threshold) {
+        return Err(AppError::Validation(
+            "HTTP 通知聚合阈值必须在 2 到 100 个之间".into(),
+        ));
+    }
     if !(5..=3600).contains(&input.dashboard_refresh_interval_sec) {
         return Err(AppError::Validation(
             "首页刷新间隔必须在 5 到 3600 秒之间".into(),
@@ -188,6 +216,18 @@ async fn update_settings(
     .await?;
     save_setting(
         &state,
+        "notification_http_aggregation_window_sec",
+        input.notification_http_aggregation_window_sec,
+    )
+    .await?;
+    save_setting(
+        &state,
+        "notification_http_aggregation_threshold",
+        input.notification_http_aggregation_threshold,
+    )
+    .await?;
+    save_setting(
+        &state,
         "dashboard_refresh_interval_sec",
         input.dashboard_refresh_interval_sec,
     )
@@ -210,6 +250,8 @@ async fn update_settings(
         "notification_failure_threshold": input.notification_failure_threshold,
         "notification_group_burst_limit": input.notification_group_burst_limit,
         "notification_group_burst_window_sec": input.notification_group_burst_window_sec,
+        "notification_http_aggregation_window_sec": input.notification_http_aggregation_window_sec,
+        "notification_http_aggregation_threshold": input.notification_http_aggregation_threshold,
         "dashboard_refresh_interval_sec": input.dashboard_refresh_interval_sec,
         "anonymous_access_cidrs": input.anonymous_access_cidrs,
         "timezone": crate::time::configured_timezone()
@@ -225,6 +267,11 @@ async fn sync_existing_values(state: &AppState, input: &SettingsInput) -> AppRes
         .bind(input.notification_cooldown_sec)
         .execute(&state.pool)
         .await?;
+    if input.notification_http_aggregation_window_sec == 0 {
+        sqlx::query("DELETE FROM notification_pending_events")
+            .execute(&state.pool)
+            .await?;
+    }
     crate::monitor::history::cleanup(state, true).await?;
     Ok(())
 }

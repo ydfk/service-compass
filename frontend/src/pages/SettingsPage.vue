@@ -32,6 +32,8 @@ const notificationCooldownSec = ref(300)
 const notificationFailureThreshold = ref(2)
 const notificationGroupBurstLimit = ref(3)
 const notificationGroupBurstWindowSec = ref(120)
+const notificationHttpAggregationWindowSec = ref(120)
+const notificationHttpAggregationThreshold = ref(2)
 const dashboardRefreshIntervalSec = ref(30)
 const anonymousAccessCidrs = ref('')
 const serverTimeZone = ref('UTC')
@@ -52,6 +54,8 @@ async function save() {
     notification_failure_threshold: notificationFailureThreshold.value,
     notification_group_burst_limit: notificationGroupBurstLimit.value,
     notification_group_burst_window_sec: notificationGroupBurstWindowSec.value,
+    notification_http_aggregation_window_sec: notificationHttpAggregationWindowSec.value,
+    notification_http_aggregation_threshold: notificationHttpAggregationThreshold.value,
     dashboard_refresh_interval_sec: dashboardRefreshIntervalSec.value,
     anonymous_access_cidrs: anonymousAccessCidrs.value,
   })
@@ -98,6 +102,8 @@ onMounted(async () => {
   notificationFailureThreshold.value = settings.notification_failure_threshold
   notificationGroupBurstLimit.value = settings.notification_group_burst_limit
   notificationGroupBurstWindowSec.value = settings.notification_group_burst_window_sec
+  notificationHttpAggregationWindowSec.value = settings.notification_http_aggregation_window_sec
+  notificationHttpAggregationThreshold.value = settings.notification_http_aggregation_threshold
   dashboardRefreshIntervalSec.value = settings.dashboard_refresh_interval_sec
   anonymousAccessCidrs.value = settings.anonymous_access_cidrs
   serverTimeZone.value = settings.timezone || 'UTC'
@@ -130,6 +136,14 @@ onMounted(async () => {
       <NFormItem label="同分组告警统计窗口（秒）">
         <NInputNumber v-model:value="notificationGroupBurstWindowSec" :min="10" :max="3600" />
         <template #feedback>默认 120 秒；超过数量上限的同组 Down 不发送，对应恢复也不会发送。</template>
+      </NFormItem>
+      <NFormItem label="HTTP 通知聚合窗口（秒）">
+        <NInputNumber v-model:value="notificationHttpAggregationWindowSec" :min="0" :max="3600" />
+        <template #feedback>默认 120 秒。窗口内恢复则静默取消；设为 0 可关闭聚合并恢复即时通知。</template>
+      </NFormItem>
+      <NFormItem label="HTTP 通知聚合阈值">
+        <NInputNumber v-model:value="notificationHttpAggregationThreshold" :min="2" :max="100" />
+        <template #feedback>默认 2 个。同一分组达到阈值时，Down 与 Recovery 分别只发送一条聚合通知。</template>
       </NFormItem>
       <NFormItem label="首页自动刷新间隔（秒）"><NInputNumber v-model:value="dashboardRefreshIntervalSec" :min="5" :max="3600" /></NFormItem>
       <NFormItem label="服务端时区">

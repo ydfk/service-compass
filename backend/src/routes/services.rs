@@ -58,6 +58,7 @@ async fn create(
 ) -> AppResult<Json<Service>> {
     localize_service_icon(&state, &mut input).await;
     validate(&input)?;
+    validate_unique_urls(&state, &input, None).await?;
     let id = Uuid::new_v4().to_string();
     persist(&state, &id, &input, true).await?;
     sync_service_monitors(&state, &id, &input).await?;
@@ -72,6 +73,7 @@ async fn update(
 ) -> AppResult<Json<Service>> {
     localize_service_icon(&state, &mut input).await;
     validate(&input)?;
+    validate_unique_urls(&state, &input, Some(&id)).await?;
     if !persist(&state, &id, &input, false).await? {
         return Err(AppError::NotFound);
     }
@@ -245,6 +247,59 @@ fn clean_url(value: Option<&str>) -> Option<String> {
     } else {
         Some(value.to_owned())
     }
+}
+
+fn normalized_url(value: Option<&str>) -> Option<String> {
+    let value = clean_url(value)?;
+    Some(
+        Url::parse(&value)
+            .map(|url| url.to_string())
+            .unwrap_or(value),
+    )
+}
+
+async fn validate_unique_urls(
+    state: &AppState,
+    input: &ServiceInput,
+    current_service_id: Option<&str>,
+) -> AppResult<()> {
+    let input_urls = [
+        ("外网地址", normalized_url(input.public_url.as_deref())),
+        ("内网地址", normalized_url(input.local_url.as_deref())),
+    ];
+    if input_urls[0].1.is_some() && input_urls[0].1 == input_urls[1].1 {
+        return Err(AppError::Validation(
+            "外网地址与当前服务的内网地址重复".into(),
+        ));
+    }
+
+    let services = sqlx::query_as::<_, (String, Option<String>, Option<String>)>(
+        "SELECT name, local_url, public_url FROM services WHERE group_id = ? AND id != ?",
+    )
+    .bind(group_id(input))
+    .bind(current_service_id.unwrap_or_default())
+    .fetch_all(&state.pool)
+    .await?;
+
+    for (input_label, input_url) in input_urls {
+        let Some(input_url) = input_url else {
+            continue;
+        };
+        for (service_name, local_url, public_url) in &services {
+            let existing_urls = [
+                ("内网地址", normalized_url(local_url.as_deref())),
+                ("外网地址", normalized_url(public_url.as_deref())),
+            ];
+            for (existing_label, existing_url) in existing_urls {
+                if existing_url.as_deref() == Some(input_url.as_str()) {
+                    return Err(AppError::Validation(format!(
+                        "{input_label}与同一空间和分组内的服务「{service_name}」的{existing_label}重复"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn service_open_url(service: &Service, mode: Option<&str>) -> (Option<String>, &'static str) {
