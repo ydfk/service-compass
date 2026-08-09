@@ -6,8 +6,17 @@ pub async fn cleanup(state: &AppState, reclaim_space: bool) -> AppResult<u64> {
     let retention_days = setting_i64(state, "retention_days", 30).await?;
     let max_per_monitor = setting_i64(state, "monitor_checks_max_per_monitor", 2000).await?;
     let cutoff = (Utc::now() - ChronoDuration::days(retention_days.max(1))).to_rfc3339();
+    let daily_cutoff = (Utc::now() - ChronoDuration::days(400))
+        .date_naive()
+        .to_string();
 
-    let mut deleted = sqlx::query("DELETE FROM monitor_checks WHERE checked_at < ?")
+    let mut deleted = sqlx::query("DELETE FROM monitor_daily_health_stats WHERE stat_date < ?")
+        .bind(daily_cutoff)
+        .execute(&state.pool)
+        .await?
+        .rows_affected();
+
+    deleted += sqlx::query("DELETE FROM monitor_checks WHERE checked_at < ?")
         .bind(cutoff)
         .execute(&state.pool)
         .await?

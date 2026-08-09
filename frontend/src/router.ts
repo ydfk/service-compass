@@ -13,6 +13,7 @@ const router = createRouter({
       children: [
         { path: '', component: () => import('./pages/AdminOverviewPage.vue') },
         { path: 'services', component: () => import('./pages/ServicesPage.vue') },
+        { path: 'health', component: () => import('./pages/HealthStatisticsPage.vue') },
         { path: 'discovery', redirect: '/admin/docker' },
         { path: 'docker', component: () => import('./pages/DockerDiscoveryPage.vue') },
         { path: 'monitors', component: () => import('./pages/MonitorsPage.vue') },

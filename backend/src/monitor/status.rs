@@ -12,11 +12,12 @@ pub async fn persist(
     let now = Utc::now();
     let now_text = now.to_rfc3339();
     let next = (now + Duration::seconds(monitor.interval_sec.max(5))).to_rfc3339();
+    let mut transaction = state.pool.begin().await?;
     let previous: Option<(String, i64, Option<String>)> = sqlx::query_as(
         "SELECT current_status, consecutive_failures, recent_checks_json FROM monitor_states WHERE monitor_id = ?",
     )
     .bind(&monitor.id)
-    .fetch_optional(&state.pool)
+    .fetch_optional(&mut *transaction)
     .await?;
     let previous_status = previous
         .as_ref()
@@ -45,7 +46,16 @@ pub async fn persist(
     .bind(&result.error_message)
     .bind(&now_text)
     .bind(&result.extra_json)
-    .execute(&state.pool)
+    .execute(&mut *transaction)
+    .await?;
+
+    super::health::record_check(
+        &mut transaction,
+        monitor,
+        result,
+        &previous_status,
+        &now_text,
+    )
     .await?;
 
     sqlx::query(
@@ -73,8 +83,9 @@ pub async fn persist(
     .bind(next)
     .bind(&now_text)
     .bind(recent_checks_json)
-    .execute(&state.pool)
+    .execute(&mut *transaction)
     .await?;
+    transaction.commit().await?;
     crate::notify::dispatcher::dispatch(
         state,
         monitor,

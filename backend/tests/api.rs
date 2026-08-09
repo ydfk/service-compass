@@ -10,6 +10,7 @@ use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode, header},
 };
+use chrono::Utc;
 use service_compass_backend::{app, config::Config, db, state::AppState};
 use tower::ServiceExt;
 
@@ -518,6 +519,231 @@ async fn settings_cleanup_caps_monitor_checks_per_monitor() {
         .await
         .unwrap();
     assert_eq!(count, 100);
+}
+
+#[tokio::test]
+async fn monitor_checks_update_daily_health_stats_transactionally() {
+    let state = test_state().await;
+    sqlx::query(
+        "INSERT INTO services (id, group_id, name, created_at, updated_at) \
+         VALUES ('health-persist-service', '00000000-0000-0000-0000-000000000000', \
+         '健康写入服务', 'now', 'now')",
+    )
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO monitors (id, service_id, name, monitor_type, interval_sec, created_at, updated_at) \
+         VALUES ('health-persist-monitor', 'health-persist-service', '健康写入监控', 'http', 60, 'now', 'now')",
+    )
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    let monitor = sqlx::query_as::<_, service_compass_backend::models::monitor::MonitorRow>(
+        "SELECT * FROM monitors WHERE id = 'health-persist-monitor'",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+
+    for (status, latency_ms) in [
+        ("up", Some(20)),
+        ("down", None),
+        ("down", None),
+        ("up", Some(40)),
+    ] {
+        service_compass_backend::monitor::status::persist(
+            &state,
+            &monitor,
+            &service_compass_backend::monitor::CheckResult {
+                status: status.into(),
+                latency_ms,
+                status_code: None,
+                error_message: (status == "down").then(|| "连接失败".into()),
+                extra_json: None,
+                internal_error: false,
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    let stats: (i64, i64, i64, i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT check_count, up_count, down_count, incident_count, \
+         estimated_downtime_seconds, latency_sum_ms, latency_count \
+         FROM monitor_daily_health_stats WHERE monitor_id = 'health-persist-monitor'",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!(stats, (4, 2, 2, 1, 120, 60, 2));
+
+    let raw_checks: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM monitor_checks WHERE monitor_id = 'health-persist-monitor'",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!(raw_checks, 4);
+}
+
+#[tokio::test]
+async fn health_statistics_support_ranges_hierarchy_and_filters() {
+    let state = test_state().await;
+    for (space_id, space_name) in [("health-space-a", "家庭"), ("health-space-b", "云端")] {
+        sqlx::query(
+            "INSERT INTO spaces (id, name, sort_order, created_at, updated_at) \
+             VALUES (?, ?, 1, 'now', 'now')",
+        )
+        .bind(space_id)
+        .bind(space_name)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    }
+    for (group_id, space_id, group_name) in [
+        ("health-group-a", "health-space-a", "家庭服务"),
+        ("health-group-b", "health-space-b", "云端服务"),
+    ] {
+        sqlx::query(
+            "INSERT INTO groups (id, space_id, name, sort_order, created_at, updated_at) \
+             VALUES (?, ?, ?, 1, 'now', 'now')",
+        )
+        .bind(group_id)
+        .bind(space_id)
+        .bind(group_name)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    }
+    for (suffix, group_id, status) in [
+        ("a", "health-group-a", "down"),
+        ("b", "health-group-b", "up"),
+    ] {
+        let service_id = format!("health-service-{suffix}");
+        let monitor_id = format!("health-monitor-{suffix}");
+        sqlx::query(
+            "INSERT INTO services (id, group_id, name, created_at, updated_at) \
+             VALUES (?, ?, ?, 'now', 'now')",
+        )
+        .bind(&service_id)
+        .bind(group_id)
+        .bind(format!("健康服务 {suffix}"))
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO monitors (id, service_id, name, monitor_type, interval_sec, created_at, updated_at) \
+             VALUES (?, ?, ?, 'http', 60, 'now', 'now')",
+        )
+        .bind(&monitor_id)
+        .bind(&service_id)
+        .bind(format!("健康监控 {suffix}"))
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO monitor_states (monitor_id, current_status, consecutive_failures, updated_at) \
+             VALUES (?, ?, 0, 'now')",
+        )
+        .bind(&monitor_id)
+        .bind(status)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    }
+
+    let today = Utc::now().date_naive().to_string();
+    for (monitor_id, up_count, down_count, incident_count, downtime, latency_sum) in [
+        (
+            "health-monitor-a",
+            90_i64,
+            10_i64,
+            2_i64,
+            600_i64,
+            9_000_i64,
+        ),
+        ("health-monitor-b", 100, 0, 0, 0, 5_000),
+    ] {
+        sqlx::query(
+            "INSERT INTO monitor_daily_health_stats \
+             (monitor_id, stat_date, check_count, up_count, down_count, incident_count, \
+              estimated_downtime_seconds, latency_sum_ms, latency_count, updated_at) \
+             VALUES (?, ?, 100, ?, ?, ?, ?, ?, 100, 'now')",
+        )
+        .bind(monitor_id)
+        .bind(&today)
+        .bind(up_count)
+        .bind(down_count)
+        .bind(incident_count)
+        .bind(downtime)
+        .bind(latency_sum)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    }
+
+    let app = app(state, Path::new("missing"));
+    let token = login_token(&app).await;
+    let response = app
+        .clone()
+        .oneshot(
+            Request::get("/api/health-statistics?range=365d")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 128 * 1024).await.unwrap();
+    let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(payload["range_days"], 365);
+    assert_eq!(payload["summary"]["service_count"], 2);
+    assert_eq!(payload["summary"]["online_service_count"], 1);
+    assert_eq!(payload["summary"]["down_service_count"], 1);
+    assert_eq!(payload["summary"]["availability_percent"], 95.0);
+    assert_eq!(payload["summary"]["fault_rate_percent"], 5.0);
+    assert_eq!(payload["summary"]["incident_count"], 2);
+    assert_eq!(payload["spaces"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        payload["spaces"][0]["groups"][0]["services"][0]["daily"]
+            .as_array()
+            .unwrap()
+            .len(),
+        365
+    );
+
+    let filtered = app
+        .clone()
+        .oneshot(
+            Request::get(
+                "/api/health-statistics?range=15d&space_id=health-space-a&group_id=health-group-a",
+            )
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(filtered.status(), StatusCode::OK);
+    let body = to_bytes(filtered.into_body(), 32 * 1024).await.unwrap();
+    let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(payload["summary"]["service_count"], 1);
+    assert_eq!(payload["summary"]["availability_percent"], 90.0);
+    assert_eq!(payload["spaces"][0]["name"], "家庭");
+    assert_eq!(payload["spaces"][0]["groups"][0]["name"], "家庭服务");
+
+    let invalid = app
+        .oneshot(
+            Request::get("/api/health-statistics?range=90d")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]

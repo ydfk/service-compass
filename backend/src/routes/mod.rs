@@ -1,6 +1,7 @@
 pub mod dashboard;
 pub mod docker;
 pub mod groups;
+pub mod health_statistics;
 pub mod icons;
 pub mod logs;
 pub mod maintenance;
@@ -61,6 +62,7 @@ pub fn protected() -> Router<AppState> {
             axum::routing::post(passkey::finish_registration),
         )
         .merge(groups::router())
+        .merge(health_statistics::router())
         .merge(icons::router())
         .merge(logs::router())
         .merge(maintenance::router())
