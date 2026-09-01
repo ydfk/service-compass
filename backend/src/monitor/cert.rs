@@ -38,29 +38,35 @@ async fn check_once(state: &AppState, monitor: &MonitorRow) -> CheckResult {
     )
     .await
     {
-        Ok(result) => result.unwrap_or_else(|error| CheckResult::down(cert_error_message(&error))),
-        Err(_) => CheckResult::down("证书检查超时"),
+        Ok(result) => result.unwrap_or_else(|error| cert_failure_result(&error)),
+        Err(_) => cert_transport_failure("证书检查超时"),
     }
 }
 
-fn cert_error_message(error: &anyhow::Error) -> String {
+fn cert_failure_result(error: &anyhow::Error) -> CheckResult {
     if error.chain().any(|cause| {
         let message = cause.to_string();
         message.contains("Temporary failure in name resolution")
             || message.contains("failed to lookup address information")
     }) {
-        return "证书域名解析失败".into();
+        return cert_transport_failure("证书域名解析失败");
     }
     let message = error.to_string();
     if message.contains("Connection refused") {
-        return "证书服务连接被拒绝".into();
+        return cert_transport_failure("证书服务连接被拒绝");
     }
     if message.to_ascii_lowercase().contains("certificate")
         || message.to_ascii_lowercase().contains("tls")
     {
-        return "TLS 证书握手失败".into();
+        return CheckResult::down("TLS 证书握手失败");
     }
-    message
+    CheckResult::down(message)
+}
+
+fn cert_transport_failure(message: &str) -> CheckResult {
+    let mut result = CheckResult::down(message);
+    result.extra_json = Some(serde_json::json!({ "failure_kind": "transport" }).to_string());
+    result
 }
 
 async fn check_inner(state: &AppState, monitor: &MonitorRow) -> anyhow::Result<CheckResult> {
@@ -145,4 +151,19 @@ async fn cert_expiry_warning_days(state: &AppState) -> i64 {
     .flatten()
     .and_then(|value| value.parse().ok())
     .unwrap_or(30)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cert_transport_failure;
+
+    #[test]
+    fn transport_failure_is_tagged_for_notification_deduplication() {
+        let result = cert_transport_failure("证书检查超时");
+        assert_eq!(result.status, "down");
+        assert_eq!(
+            result.extra_json.as_deref(),
+            Some(r#"{"failure_kind":"transport"}"#)
+        );
+    }
 }

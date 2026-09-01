@@ -316,7 +316,7 @@ async fn http_notifications_are_aggregated_for_down_and_recovery() {
     .execute(&state.pool)
     .await
     .unwrap();
-    for suffix in ["a", "b"] {
+    for suffix in ["a", "b", "c"] {
         let service_id = format!("aggregate-service-{suffix}");
         let monitor_id = format!("aggregate-monitor-{suffix}");
         sqlx::query(
@@ -380,12 +380,12 @@ async fn http_notifications_are_aggregated_for_down_and_recovery() {
         .await
         .unwrap();
     assert_eq!(down_deliveries, 1);
-    assert_eq!(open_events, 2);
+    assert_eq!(open_events, 3);
 
     sqlx::query(
         "UPDATE monitor_states SET current_status = 'up', previous_status = 'down', \
          consecutive_failures = 0, last_error = NULL, updated_at = 'now' \
-         WHERE monitor_id LIKE 'aggregate-monitor-%'",
+         WHERE monitor_id IN ('aggregate-monitor-a', 'aggregate-monitor-b')",
     )
     .execute(&state.pool)
     .await
@@ -400,6 +400,30 @@ async fn http_notifications_are_aggregated_for_down_and_recovery() {
         )
         .await;
     }
+    tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+    assert_eq!(webhook_count.load(Ordering::SeqCst), 1);
+    let open_events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM notification_open_events")
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(open_events, 3);
+
+    sqlx::query(
+        "UPDATE monitor_states SET current_status = 'up', previous_status = 'down', \
+         consecutive_failures = 0, last_error = NULL, updated_at = 'now' \
+         WHERE monitor_id = 'aggregate-monitor-c'",
+    )
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    service_compass_backend::notify::aggregation::enqueue(
+        &state,
+        "aggregate-monitor-c",
+        "aggregate-channel",
+        "monitor_recovery",
+        1,
+    )
+    .await;
     wait_for_webhook_count(&webhook_count, 2).await;
     let recovery_deliveries: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM notification_deliveries WHERE event_type = 'monitor_recovery' AND success = 1",

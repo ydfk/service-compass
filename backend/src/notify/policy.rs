@@ -103,6 +103,16 @@ pub async fn update_open_event(
     channel_id: &str,
     event_type: &str,
 ) {
+    update_open_event_with_aggregate(state, monitor_id, channel_id, event_type, None).await;
+}
+
+pub async fn update_open_event_with_aggregate(
+    state: &AppState,
+    monitor_id: &str,
+    channel_id: &str,
+    event_type: &str,
+    aggregate_id: Option<&str>,
+) {
     let result = if event_type == "monitor_recovery" {
         sqlx::query("DELETE FROM notification_open_events WHERE monitor_id = ? AND channel_id = ?")
             .bind(monitor_id)
@@ -111,14 +121,17 @@ pub async fn update_open_event(
             .await
     } else if matches!(event_type, "monitor_down" | "monitor_warning") {
         sqlx::query(
-            "INSERT INTO notification_open_events (monitor_id, channel_id, event_type, opened_at) \
-             VALUES (?, ?, ?, ?) ON CONFLICT(monitor_id, channel_id) DO UPDATE SET \
-             event_type = excluded.event_type, opened_at = excluded.opened_at",
+            "INSERT INTO notification_open_events \
+             (monitor_id, channel_id, event_type, opened_at, aggregate_id) \
+             VALUES (?, ?, ?, ?, ?) ON CONFLICT(monitor_id, channel_id) DO UPDATE SET \
+             event_type = excluded.event_type, opened_at = excluded.opened_at, \
+             aggregate_id = excluded.aggregate_id",
         )
         .bind(monitor_id)
         .bind(channel_id)
         .bind(event_type)
         .bind(Utc::now().to_rfc3339())
+        .bind(aggregate_id)
         .execute(&state.pool)
         .await
     } else {

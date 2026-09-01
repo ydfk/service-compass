@@ -3,6 +3,7 @@ use std::time::Duration;
 use anyhow::Result;
 use chrono::{Duration as ChronoDuration, Utc};
 use sqlx::FromRow;
+use uuid::Uuid;
 
 use crate::{
     models::monitor::MonitorRow,
@@ -130,6 +131,12 @@ async fn process_due(state: &AppState, due: PendingEvent, threshold: i64) -> Res
         delete_pending(state, &due).await?;
         return Ok(());
     };
+    if due.event_type == "monitor_recovery"
+        && let Some(aggregate_id) = load_aggregate_id(state, &due).await?
+    {
+        process_aggregate_recovery(state, &due, &aggregate_id).await?;
+        return Ok(());
+    }
     let batch = load_batch(state, &due, context.group_id.as_deref()).await?;
     let mut candidates = Vec::new();
     for pending in batch {
@@ -145,6 +152,89 @@ async fn process_due(state: &AppState, due: PendingEvent, threshold: i64) -> Res
     {
         send_individual(state, candidate).await?;
     }
+    Ok(())
+}
+
+async fn load_aggregate_id(state: &AppState, pending: &PendingEvent) -> Result<Option<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT aggregate_id FROM notification_open_events \
+         WHERE monitor_id = ? AND channel_id = ?",
+    )
+    .bind(&pending.monitor_id)
+    .bind(&pending.channel_id)
+    .fetch_optional(&state.pool)
+    .await?
+    .flatten())
+}
+
+async fn process_aggregate_recovery(
+    state: &AppState,
+    due: &PendingEvent,
+    aggregate_id: &str,
+) -> Result<()> {
+    let monitor_ids = sqlx::query_scalar::<_, String>(
+        "SELECT monitor_id FROM notification_open_events \
+         WHERE channel_id = ? AND aggregate_id = ? ORDER BY opened_at",
+    )
+    .bind(&due.channel_id)
+    .bind(aggregate_id)
+    .fetch_all(&state.pool)
+    .await?;
+    let mut candidates = Vec::with_capacity(monitor_ids.len());
+    for monitor_id in monitor_ids {
+        let pending = PendingEvent {
+            monitor_id,
+            channel_id: due.channel_id.clone(),
+            event_type: "monitor_recovery".into(),
+        };
+        let Some(candidate) = load_open_recovery_candidate(state, pending).await? else {
+            continue;
+        };
+        if candidate.context.current_status != "up" {
+            postpone_aggregate_recovery(state, &due.channel_id, aggregate_id).await?;
+            return Ok(());
+        }
+        candidates.push(candidate);
+    }
+    if candidates.is_empty() {
+        delete_pending(state, due).await?;
+        return Ok(());
+    }
+    send_aggregate(state, candidates).await
+}
+
+async fn load_open_recovery_candidate(
+    state: &AppState,
+    pending: PendingEvent,
+) -> Result<Option<Candidate>> {
+    let monitor = sqlx::query_as::<_, MonitorRow>("SELECT * FROM monitors WHERE id = ?")
+        .bind(&pending.monitor_id)
+        .fetch_optional(&state.pool)
+        .await?;
+    let context = load_context(state, &pending.monitor_id).await?;
+    Ok(monitor.zip(context).map(|(monitor, context)| Candidate {
+        pending,
+        monitor,
+        context,
+    }))
+}
+
+async fn postpone_aggregate_recovery(
+    state: &AppState,
+    channel_id: &str,
+    aggregate_id: &str,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE notification_pending_events SET due_at = ? WHERE channel_id = ? \
+         AND event_type = 'monitor_recovery' AND monitor_id IN (SELECT monitor_id \
+         FROM notification_open_events WHERE channel_id = ? AND aggregate_id = ?)",
+    )
+    .bind((Utc::now() + ChronoDuration::seconds(30)).to_rfc3339())
+    .bind(channel_id)
+    .bind(channel_id)
+    .bind(aggregate_id)
+    .execute(&state.pool)
+    .await?;
     Ok(())
 }
 
@@ -351,8 +441,16 @@ async fn record_aggregate_success(
         None,
     )
     .await;
+    let aggregate_id = (event_type == "monitor_down").then(|| Uuid::new_v4().to_string());
     for candidate in candidates {
-        policy::update_open_event(state, &candidate.monitor.id, channel_id, event_type).await;
+        policy::update_open_event_with_aggregate(
+            state,
+            &candidate.monitor.id,
+            channel_id,
+            event_type,
+            aggregate_id.as_deref(),
+        )
+        .await;
     }
 }
 
