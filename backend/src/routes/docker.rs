@@ -143,8 +143,8 @@ async fn add_candidate(
     let service_id = Uuid::new_v4().to_string();
     let now = Utc::now().to_rfc3339();
     let name = input.name.as_deref().unwrap_or(&candidate.suggested_name);
-    let local_url = input.local_url.or(candidate.local_url);
-    let public_url = input.public_url.or(candidate.public_url);
+    let local_url = clean_url(input.local_url).or(candidate.local_url);
+    let public_url = clean_url(input.public_url).or(candidate.public_url);
     let mut transaction = state.pool.begin().await?;
     sqlx::query(
         "INSERT INTO services (id, group_id, name, icon_type, icon_value, local_url, public_url, \
@@ -283,6 +283,15 @@ fn encrypt_optional(state: &AppState, value: Option<&str>) -> AppResult<Option<S
         .filter(|item| !item.trim().is_empty())
         .map(|item| state.secrets.encrypt(item).map_err(AppError::Internal))
         .transpose()
+}
+
+fn clean_url(value: Option<String>) -> Option<String> {
+    let trimmed = value?.trim().to_owned();
+    if trimmed.is_empty() || matches!(trimmed.as_str(), "http://" | "https://") {
+        None
+    } else {
+        Some(trimmed)
+    }
 }
 
 fn validate(input: &DockerEndpointInput, creating: bool) -> AppResult<()> {

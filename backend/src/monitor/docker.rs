@@ -82,16 +82,20 @@ async fn check_once(state: &AppState, monitor: &MonitorRow) -> Result<CheckResul
     );
     let started = Instant::now();
     let docker = client::connect(state, &endpoint)?;
-    let (container_id, inspect) = resolve_container(
-        state,
-        &docker,
-        service_id,
-        container_id,
-        container_name,
-        compose_project,
-        compose_service,
+    let (container_id, inspect) = tokio::time::timeout(
+        Duration::from_secs(monitor.timeout_sec.max(1) as u64),
+        resolve_container(
+            state,
+            &docker,
+            service_id,
+            container_id,
+            container_name,
+            compose_project,
+            compose_service,
+        ),
     )
-    .await?;
+    .await
+    .context("Docker 容器检查超时")??;
     let value = serde_json::to_value(inspect)?;
     let status = json_text(&value, &["State", "Status"])
         .or_else(|| json_text(&value, &["state", "status"]))

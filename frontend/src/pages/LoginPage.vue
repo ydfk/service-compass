@@ -48,9 +48,16 @@ async function loginWithPasskey() {
 }
 
 function loginRedirect() {
-  return typeof route.query.redirect === 'string' && route.query.redirect !== '/login'
-    ? route.query.redirect
-    : '/'
+  const redirect = route.query.redirect
+  if (
+    typeof redirect === 'string' &&
+    redirect.startsWith('/') &&
+    !redirect.startsWith('//') &&
+    redirect !== '/login'
+  ) {
+    return redirect
+  }
+  return '/'
 }
 
 onMounted(async () => {

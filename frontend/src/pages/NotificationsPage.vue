@@ -29,14 +29,18 @@ import { formatDateTime } from '../utils/time'
 interface ChannelSecrets {
   server_url: string
   device_key: string
+  has_device_key: boolean
   sound: string
   group: string
   url: string
+  has_url_secret: boolean
   method: string
   headers: string
+  has_headers: boolean
   mode: string
   base_url: string
   token: string
+  has_token: boolean
   user_ids: string
   verify_tls: boolean
   service_scope: 'all' | 'selected'
@@ -140,14 +144,18 @@ function emptySecrets(): ChannelSecrets {
   return {
     server_url: 'https://api.day.app',
     device_key: '',
+    has_device_key: false,
     sound: 'bell',
     group: 'ServiceCompass',
     url: '',
+    has_url_secret: false,
     method: 'POST',
     headers: '{}',
+    has_headers: false,
     mode: 'incoming',
     base_url: '',
     token: '',
+    has_token: false,
     user_ids: '',
     verify_tls: true,
     service_scope: 'all',
@@ -175,16 +183,23 @@ function openChannel(channel?: NotificationChannel) {
 function secretsFromConfig(config: Record<string, unknown>): ChannelSecrets {
   const value = emptySecrets()
   if (typeof config.server_url === 'string') value.server_url = config.server_url
+  // 后端返回脱敏配置时，敏感凭据默认留空，留空保存表示保留原值。
+  value.has_device_key = Boolean(config.has_device_key)
   if (typeof config.device_key === 'string') value.device_key = config.device_key
   if (typeof config.sound === 'string') value.sound = config.sound
   if (typeof config.group === 'string') value.group = config.group
   if (typeof config.url === 'string') value.url = config.url
+  value.has_url_secret = Boolean(config.has_url_secret)
   if (typeof config.method === 'string') value.method = config.method
+  value.has_headers = Boolean(config.has_headers)
   if (config.headers && typeof config.headers === 'object') {
     value.headers = JSON.stringify(config.headers, null, 2)
+  } else {
+    value.headers = ''
   }
   if (typeof config.mode === 'string') value.mode = config.mode
   if (typeof config.base_url === 'string') value.base_url = config.base_url
+  value.has_token = Boolean(config.has_token)
   if (typeof config.token === 'string') value.token = config.token
   if (Array.isArray(config.user_ids)) value.user_ids = config.user_ids.map(String).join(', ')
   if (typeof config.verify_tls === 'boolean') value.verify_tls = config.verify_tls
@@ -202,36 +217,45 @@ async function saveChannel() {
   const config = buildConfig()
   if (!config) return message.warning('请填写完整的通知配置')
   const input = { ...channelForm.value, config }
-  if (editingChannel.value) await notificationsApi.updateChannel(editingChannel.value.id, input)
-  else await notificationsApi.createChannel(input)
-  channelModal.value = false
-  message.success('通知通道已保存')
-  await load()
+  try {
+    if (editingChannel.value) await notificationsApi.updateChannel(editingChannel.value.id, input)
+    else await notificationsApi.createChannel(input)
+    channelModal.value = false
+    message.success('通知通道已保存')
+    await load()
+  } catch (error) {
+    message.error(error instanceof Error ? error.message : '通知通道保存失败')
+  }
 }
 
 function buildConfig(): Record<string, unknown> | undefined {
   const value = secrets.value
   const scoped = serviceScopeConfig()
+  const isEditing = Boolean(editingChannel.value)
   if (channelForm.value.channel_type === 'bark') {
-    if (!value.device_key) return undefined
+    if (!value.device_key.trim() && !(isEditing && value.has_device_key)) return undefined
     return {
       server_url: value.server_url,
-      device_key: value.device_key,
+      device_key: value.device_key.trim(),
       sound: value.sound,
       group: value.group,
       ...scoped,
     }
   }
   if (channelForm.value.channel_type === 'webhook') {
-    if (!value.url) return undefined
-    let headers: Record<string, string>
-    try {
-      headers = JSON.parse(value.headers) as Record<string, string>
-    } catch {
-      message.error('Webhook Headers 必须是 JSON')
-      return undefined
+    if (!value.url.trim()) return undefined
+    let headers: Record<string, string> | null = null
+    if (value.headers.trim()) {
+      try {
+        headers = JSON.parse(value.headers) as Record<string, string>
+      } catch {
+        message.error('Webhook Headers 必须是 JSON')
+        return undefined
+      }
+    } else if (!isEditing) {
+      headers = {}
     }
-    return { url: value.url, method: value.method, headers, ...scoped }
+    return { url: value.url.trim(), method: value.method, headers, ...scoped }
   }
   return buildSynologyConfig(scoped)
 }
@@ -273,9 +297,13 @@ function selectAllServices() {
 }
 
 async function testChannel(channel: NotificationChannel) {
-  const result = await notificationsApi.testChannel(channel.id)
-  message.success(`测试发送成功 · HTTP ${result.status_code}`)
-  deliveries.value = await notificationsApi.deliveries()
+  try {
+    const result = await notificationsApi.testChannel(channel.id)
+    message.success(`测试发送成功 · HTTP ${result.status_code}`)
+    deliveries.value = await notificationsApi.deliveries()
+  } catch (error) {
+    message.error(error instanceof Error ? error.message : '测试发送失败')
+  }
 }
 
 function removeChannel(channel: NotificationChannel) {
@@ -286,8 +314,12 @@ function removeChannel(channel: NotificationChannel) {
     negativeText: '取消',
     maskClosable: false,
     onPositiveClick: async () => {
-      await notificationsApi.removeChannel(channel.id)
-      await load()
+      try {
+        await notificationsApi.removeChannel(channel.id)
+        await load()
+      } catch (error) {
+        message.error(error instanceof Error ? error.message : '删除通知通道失败')
+      }
     },
   })
 }
@@ -431,12 +463,23 @@ onMounted(load)
 
       <template v-if="channelForm.channel_type === 'bark'">
         <NFormItem label="服务器地址"><NInput v-model:value="secrets.server_url" /></NFormItem>
-        <NFormItem label="Device Key"><NInput v-model:value="secrets.device_key" /></NFormItem>
+        <NFormItem label="Device Key">
+          <NInput
+            v-model:value="secrets.device_key"
+            type="password"
+            show-password-on="click"
+            :placeholder="editingChannel && secrets.has_device_key ? '留空则保留现有 Device Key' : '填写 Bark Device Key'"
+          />
+        </NFormItem>
       </template>
       <template v-else-if="channelForm.channel_type === 'webhook'">
         <NFormItem label="Webhook URL"><NInput v-model:value="secrets.url" /></NFormItem>
         <NFormItem label="Headers JSON">
-          <NInput v-model:value="secrets.headers" type="textarea" placeholder='{"Authorization":"Bearer ..."}' />
+          <NInput
+            v-model:value="secrets.headers"
+            type="textarea"
+            :placeholder="editingChannel && secrets.has_headers ? '留空则保留现有 Headers；填写新 JSON 将覆盖' : '{&quot;Authorization&quot;:&quot;Bearer ...&quot;}'"
+          />
         </NFormItem>
       </template>
       <template v-else>
@@ -453,7 +496,12 @@ onMounted(load)
           <NInput v-model:value="secrets.base_url" placeholder="填写 NAS 地址或 DSM 生成的完整 URL" />
         </NFormItem>
         <NFormItem label="Token（完整 URL 已包含时可不填）">
-          <NInput v-model:value="secrets.token" placeholder="填写 Synology Chat Token" />
+          <NInput
+            v-model:value="secrets.token"
+            type="password"
+            show-password-on="click"
+            :placeholder="editingChannel && secrets.has_token ? '留空则保留现有 Token' : '填写 Synology Chat Token'"
+          />
         </NFormItem>
         <NFormItem v-if="secrets.mode === 'chatbot'" label="用户 ID（逗号或换行分隔）">
           <NInput v-model:value="secrets.user_ids" placeholder="例如：5, 12" />

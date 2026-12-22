@@ -1,9 +1,12 @@
+use std::collections::HashMap;
+
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
     routing::{get, patch, post},
 };
 use chrono::Utc;
+use reqwest::Url;
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -37,6 +40,17 @@ type MonitorStateSummary = (
     Option<String>,
     Option<String>,
 );
+
+type MonitorStateListRow = (
+    String,
+    String,
+    Option<String>,
+    Option<i64>,
+    Option<String>,
+);
+
+type MonitorRuleTuple = (String, bool, bool, bool, i64, bool);
+type MonitorRuleListRow = (String, String, bool, bool, bool, i64, bool);
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -73,12 +87,110 @@ async fn update_notification(
 }
 
 async fn list(State(state): State<AppState>) -> AppResult<Json<Vec<MonitorView>>> {
-    let rows = sqlx::query_as::<_, MonitorRow>("SELECT * FROM monitors ORDER BY name")
-        .fetch_all(&state.pool)
-        .await?;
+    let rows =
+        sqlx::query_as::<_, MonitorRow>("SELECT * FROM monitors ORDER BY created_at, name")
+            .fetch_all(&state.pool)
+            .await?;
+    if rows.is_empty() {
+        return Ok(Json(Vec::new()));
+    }
+
+    // 批量加载状态、最近检查、通知规则与服务地址，避免 N+1 查询。
+    let state_rows: Vec<MonitorStateListRow> = sqlx::query_as(
+        "SELECT monitor_id, current_status, last_checked_at, last_latency_ms, last_error \
+         FROM monitor_states",
+    )
+    .fetch_all(&state.pool)
+    .await?;
+    let mut states_by_monitor = HashMap::with_capacity(state_rows.len());
+    for (monitor_id, current_status, last_checked_at, last_latency_ms, last_error) in state_rows {
+        states_by_monitor.insert(
+            monitor_id,
+            (current_status, last_checked_at, last_latency_ms, last_error),
+        );
+    }
+
+    let check_rows = sqlx::query_as::<_, MonitorCheck>(
+        "SELECT id, monitor_id, status, latency_ms, status_code, error_message, checked_at, extra_json \
+         FROM ( \
+             SELECT id, monitor_id, status, latency_ms, status_code, error_message, checked_at, extra_json, \
+                    ROW_NUMBER() OVER (PARTITION BY monitor_id ORDER BY checked_at DESC, id DESC) AS row_num \
+             FROM monitor_checks \
+         ) WHERE row_num <= 30 \
+         ORDER BY monitor_id, checked_at DESC, id DESC",
+    )
+    .fetch_all(&state.pool)
+    .await?;
+    let mut checks_by_monitor: HashMap<String, Vec<MonitorCheck>> = HashMap::new();
+    for check in check_rows {
+        checks_by_monitor
+            .entry(check.monitor_id.clone())
+            .or_default()
+            .push(check);
+    }
+
+    let rule_rows: Vec<MonitorRuleListRow> = sqlx::query_as(
+        "SELECT monitor_id, channel_id, notify_on_down, notify_on_recovery, notify_on_warning, cooldown_sec, enabled \
+         FROM notification_rules WHERE monitor_id IS NOT NULL ORDER BY created_at",
+    )
+    .fetch_all(&state.pool)
+    .await?;
+    let mut rules_by_monitor: HashMap<String, Vec<MonitorRuleTuple>> = HashMap::new();
+    for (monitor_id, channel_id, on_down, on_recovery, on_warning, cooldown_sec, enabled) in
+        rule_rows
+    {
+        rules_by_monitor.entry(monitor_id).or_default().push((
+            channel_id,
+            on_down,
+            on_recovery,
+            on_warning,
+            cooldown_sec,
+            enabled,
+        ));
+    }
+
+    let service_rows: Vec<(String, Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT id, local_url, public_url FROM services")
+            .fetch_all(&state.pool)
+            .await?;
+    let mut services_by_id = HashMap::with_capacity(service_rows.len());
+    for (service_id, local_url, public_url) in service_rows {
+        services_by_id.insert(service_id, (local_url, public_url));
+    }
+
     let mut views = Vec::with_capacity(rows.len());
     for row in rows {
-        views.push(view_with_state(&state, row).await?);
+        let mut view = MonitorView::from_row(row);
+        if let Some((status, checked_at, latency, error)) = states_by_monitor.get(&view.id) {
+            view.current_status = status.clone();
+            view.last_checked_at = checked_at.clone();
+            view.last_latency_ms = *latency;
+            view.last_error = error.clone();
+        }
+        if let Some(checks) = checks_by_monitor.remove(&view.id) {
+            view.last_extra_json = checks.first().and_then(|item| item.extra_json.clone());
+            view.recent_statuses = checks
+                .iter()
+                .rev()
+                .map(|item| item.status.clone())
+                .collect();
+            view.recent_checks = checks.into_iter().take(5).collect();
+        }
+        if let Some(rules) = rules_by_monitor.remove(&view.id) {
+            apply_notification_rules(&mut view, rules);
+        }
+        let service_urls = view
+            .service_id
+            .as_deref()
+            .and_then(|service_id| services_by_id.get(service_id));
+        view.resolved_target_url = resolve_view_target_url(
+            &view.monitor_type,
+            &view.target_url_mode,
+            view.target_url.as_deref(),
+            service_urls.and_then(|item| item.0.as_deref()),
+            service_urls.and_then(|item| item.1.as_deref()),
+        );
+        views.push(view);
     }
     Ok(Json(views))
 }
@@ -197,7 +309,45 @@ async fn view_with_state(state: &AppState, row: MonitorRow) -> AppResult<Monitor
     .rev()
     .collect();
     apply_notification_settings(state, &mut view).await?;
+    let service_urls: Option<(Option<String>, Option<String>)> = match view.service_id.as_deref() {
+        Some(service_id) => {
+            sqlx::query_as("SELECT local_url, public_url FROM services WHERE id = ?")
+                .bind(service_id)
+                .fetch_optional(&state.pool)
+                .await?
+        }
+        None => None,
+    };
+    view.resolved_target_url = resolve_view_target_url(
+        &view.monitor_type,
+        &view.target_url_mode,
+        view.target_url.as_deref(),
+        service_urls
+            .as_ref()
+            .and_then(|item| item.0.as_deref()),
+        service_urls
+            .as_ref()
+            .and_then(|item| item.1.as_deref()),
+    );
     Ok(view)
+}
+
+fn resolve_view_target_url(
+    monitor_type: &str,
+    target_url_mode: &str,
+    target_url: Option<&str>,
+    local_url: Option<&str>,
+    public_url: Option<&str>,
+) -> Option<String> {
+    if !matches!(monitor_type, "http" | "http_keyword") {
+        return monitor::http::clean_url(target_url.map(ToOwned::to_owned));
+    }
+    match target_url_mode {
+        "custom" => monitor::http::clean_url(target_url.map(ToOwned::to_owned)),
+        "local" => monitor::http::clean_url(local_url.map(ToOwned::to_owned)),
+        "public" => monitor::http::clean_url(public_url.map(ToOwned::to_owned)),
+        _ => None,
+    }
 }
 
 async fn apply_notification_settings(state: &AppState, view: &mut MonitorView) -> AppResult<()> {
@@ -208,8 +358,13 @@ async fn apply_notification_settings(state: &AppState, view: &mut MonitorView) -
     .bind(&view.id)
     .fetch_all(&state.pool)
     .await?;
+    apply_notification_rules(view, rules);
+    Ok(())
+}
+
+fn apply_notification_rules(view: &mut MonitorView, rules: Vec<MonitorRuleTuple>) {
     let Some(first) = rules.first() else {
-        return Ok(());
+        return;
     };
     let notify_on_down = first.1;
     let notify_on_recovery = first.2;
@@ -221,11 +376,16 @@ async fn apply_notification_settings(state: &AppState, view: &mut MonitorView) -
     view.notify_on_recovery = notify_on_recovery;
     view.notify_on_warning = notify_on_warning;
     view.notification_cooldown_sec = cooldown_sec;
-    Ok(())
 }
 
 async fn save(state: &AppState, id: &str, input: &MonitorInput, insert: bool) -> AppResult<bool> {
     let mut input = input.clone();
+    if matches!(input.monitor_type.as_str(), "http" | "http_keyword")
+        && input.target_url_mode != "custom"
+    {
+        // 非自定义模式清空残留的 target_url，避免详情页和通知展示旧地址。
+        input.target_url = None;
+    }
     apply_global_settings(state, &mut input).await?;
     let existing_secrets: Option<(Option<String>, Option<String>, Option<String>)> = if insert {
         None
@@ -284,7 +444,21 @@ async fn save(state: &AppState, id: &str, input: &MonitorInput, insert: bool) ->
     } else {
         query = query.bind(&now).bind(id);
     }
-    Ok(query.execute(&state.pool).await?.rows_affected() > 0)
+    let updated = query.execute(&state.pool).await?.rows_affected() > 0;
+    if updated && !insert {
+        // 更新监控配置后立即重置调度时间，并在缺失时自愈 monitor_states 记录。
+        sqlx::query(
+            "INSERT INTO monitor_states (monitor_id, next_check_at, updated_at) VALUES (?, ?, ?) \
+             ON CONFLICT(monitor_id) DO UPDATE SET next_check_at = excluded.next_check_at, \
+             updated_at = excluded.updated_at",
+        )
+        .bind(id)
+        .bind(&now)
+        .bind(&now)
+        .execute(&state.pool)
+        .await?;
+    }
+    Ok(updated)
 }
 
 fn bind_input<'q>(
@@ -351,11 +525,41 @@ fn validate(input: &MonitorInput) -> AppResult<()> {
     if is_http && !matches!(input.request_body_type.as_str(), "json" | "form") {
         return Err(AppError::Validation("请求体编码必须是 json 或 form".into()));
     }
-    if is_http
-        && input.target_url_mode == "custom"
-        && input.target_url.as_deref().unwrap_or_default().is_empty()
-    {
-        return Err(AppError::Validation("目标 URL 不能为空".into()));
+    if is_http {
+        match input.target_url_mode.as_str() {
+            "custom" => {
+                let target_url = input
+                    .target_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| AppError::Validation("目标 URL 不能为空".into()))?;
+                let parsed = Url::parse(target_url)
+                    .map_err(|_| AppError::Validation("目标 URL 格式无效".into()))?;
+                if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+                    return Err(AppError::Validation(
+                        "目标 URL 必须以 http:// 或 https:// 开头".into(),
+                    ));
+                }
+            }
+            "local" | "public" => {
+                if input
+                    .service_id
+                    .as_deref()
+                    .map(str::trim)
+                    .is_none_or(str::is_empty)
+                {
+                    return Err(AppError::Validation(
+                        "地址来源选择服务地址时必须关联服务".into(),
+                    ));
+                }
+            }
+            _ => {
+                return Err(AppError::Validation(
+                    "监控地址来源仅支持 custom、local 或 public".into(),
+                ));
+            }
+        }
     }
     if input.monitor_type == "http_keyword"
         && input.keyword.as_deref().unwrap_or_default().is_empty()

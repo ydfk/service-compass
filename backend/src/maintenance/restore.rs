@@ -31,10 +31,11 @@ pub fn apply_pending_restore(config: &Config) -> anyhow::Result<()> {
     fs::create_dir_all(&backup_dir)?;
     backup_existing(config, &backup_dir)?;
 
-    replace_file(
-        &db,
-        &archive::database_file(config).map_err(|error| anyhow::anyhow!(error))?,
-    )?;
+    let target_db = archive::database_file(config).map_err(|error| anyhow::anyhow!(error))?;
+    // 清理旧的 WAL/SHM 旁路文件，避免恢复后回放旧日志导致数据库异常。
+    remove_sqlite_sidecars(&target_db)?;
+    replace_file(&db, &target_db)?;
+    remove_sqlite_sidecars(&target_db)?;
     replace_file(&secret, &config.secret_file)?;
     let target_icons = local::icon_directory(config);
     if target_icons.exists() {
@@ -137,6 +138,17 @@ fn backup_existing(config: &Config, backup_dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn remove_sqlite_sidecars(db_path: &Path) -> anyhow::Result<()> {
+    let base = db_path.to_string_lossy();
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = PathBuf::from(format!("{base}{suffix}"));
+        if sidecar.exists() {
+            fs::remove_file(sidecar)?;
+        }
+    }
+    Ok(())
+}
+
 fn replace_file(source: &Path, target: &Path) -> anyhow::Result<()> {
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
@@ -166,4 +178,28 @@ fn safe_zip_path(name: &str) -> bool {
         && path
             .components()
             .all(|component| matches!(component, Component::Normal(_)))
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::tempdir;
+
+    use super::remove_sqlite_sidecars;
+
+    #[test]
+    fn remove_sqlite_sidecars_deletes_wal_and_shm_files() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("service-compass.db");
+        let wal = dir.path().join("service-compass.db-wal");
+        let shm = dir.path().join("service-compass.db-shm");
+        std::fs::write(&db, b"db").unwrap();
+        std::fs::write(&wal, b"wal").unwrap();
+        std::fs::write(&shm, b"shm").unwrap();
+
+        remove_sqlite_sidecars(&db).unwrap();
+
+        assert!(db.exists());
+        assert!(!wal.exists());
+        assert!(!shm.exists());
+    }
 }

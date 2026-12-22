@@ -9,12 +9,18 @@ const props = withDefaults(
     notificationChannels?: NotificationChannel[]
     showIdentity?: boolean
     showNotification?: boolean
+    showEnabledSwitch?: boolean
+    serviceLocalUrl?: string | null
+    servicePublicUrl?: string | null
     allowedTypes?: MonitorInput['monitor_type'][]
   }>(),
   {
     notificationChannels: () => [],
     showIdentity: true,
     showNotification: false,
+    showEnabledSwitch: true,
+    serviceLocalUrl: null,
+    servicePublicUrl: null,
     allowedTypes: () => ['http', 'http_keyword', 'dns', 'cert', 'docker', 'postgres'],
   },
 )
@@ -42,6 +48,34 @@ const ignoreTlsErrors = computed({
     model.value.tls_verify = !value
   },
 })
+const hasServiceUrlContext = computed(() => !props.showIdentity)
+const targetSourceFeedback = computed(() => {
+  if (!hasServiceUrlContext.value) return ''
+  if (model.value.target_url_mode === 'local') {
+    const url = props.serviceLocalUrl?.trim()
+    return url ? `将监控内网地址：${url}` : '请先在上方填写内网地址'
+  }
+  if (model.value.target_url_mode === 'public') {
+    const url = props.servicePublicUrl?.trim()
+    return url ? `将监控外网地址：${url}` : '请先在上方填写外网地址'
+  }
+  return ''
+})
+const targetSourceStatus = computed(() => {
+  if (!hasServiceUrlContext.value) return undefined
+  if (model.value.target_url_mode === 'local' && !props.serviceLocalUrl?.trim()) return 'warning'
+  if (model.value.target_url_mode === 'public' && !props.servicePublicUrl?.trim()) return 'warning'
+  return undefined
+})
+
+watch(
+  () => model.value.target_url_mode,
+  (mode) => {
+    if (['http', 'http_keyword'].includes(model.value.monitor_type) && mode !== 'custom') {
+      model.value.target_url = ''
+    }
+  },
+)
 
 watch(
   () => model.value.monitor_type,
@@ -81,7 +115,12 @@ watch(
           :options="typeOptions"
         />
       </NFormItem>
-      <NFormItem v-if="['http', 'http_keyword'].includes(model.monitor_type)" label="地址来源">
+      <NFormItem
+        v-if="['http', 'http_keyword'].includes(model.monitor_type)"
+        label="地址来源"
+        :validation-status="targetSourceStatus"
+        :feedback="targetSourceFeedback || undefined"
+      >
         <NSelect
           v-model:value="model.target_url_mode"
           :options="[
@@ -222,7 +261,7 @@ watch(
       <template v-if="['http', 'http_keyword'].includes(model.monitor_type)">
         <label><NSwitch v-model:value="ignoreTlsErrors" /> 忽略 HTTPS TLS/SSL 错误</label>
       </template>
-      <label><NSwitch v-model:value="model.enabled" /> 启用监控</label>
+      <label v-if="showEnabledSwitch"><NSwitch v-model:value="model.enabled" /> 启用监控</label>
     </div>
     <div v-if="showNotification" class="notify-box">
       <div class="switches">

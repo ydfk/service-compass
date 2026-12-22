@@ -45,28 +45,36 @@ const message = useMessage()
 const auth = useAuthStore()
 
 async function save() {
-  await settingsApi.update({
-    retention_days: retentionDays.value,
-    log_retention_days: logRetentionDays.value,
-    monitor_checks_max_per_monitor: monitorChecksMaxPerMonitor.value,
-    cert_expiry_warning_days: certExpiryWarningDays.value,
-    notification_cooldown_sec: notificationCooldownSec.value,
-    notification_failure_threshold: notificationFailureThreshold.value,
-    notification_group_burst_limit: notificationGroupBurstLimit.value,
-    notification_group_burst_window_sec: notificationGroupBurstWindowSec.value,
-    notification_http_aggregation_window_sec: notificationHttpAggregationWindowSec.value,
-    notification_http_aggregation_threshold: notificationHttpAggregationThreshold.value,
-    dashboard_refresh_interval_sec: dashboardRefreshIntervalSec.value,
-    anonymous_access_cidrs: anonymousAccessCidrs.value,
-  })
-  message.success('设置已保存')
+  try {
+    await settingsApi.update({
+      retention_days: retentionDays.value,
+      log_retention_days: logRetentionDays.value,
+      monitor_checks_max_per_monitor: monitorChecksMaxPerMonitor.value,
+      cert_expiry_warning_days: certExpiryWarningDays.value,
+      notification_cooldown_sec: notificationCooldownSec.value,
+      notification_failure_threshold: notificationFailureThreshold.value,
+      notification_group_burst_limit: notificationGroupBurstLimit.value,
+      notification_group_burst_window_sec: notificationGroupBurstWindowSec.value,
+      notification_http_aggregation_window_sec: notificationHttpAggregationWindowSec.value,
+      notification_http_aggregation_threshold: notificationHttpAggregationThreshold.value,
+      dashboard_refresh_interval_sec: dashboardRefreshIntervalSec.value,
+      anonymous_access_cidrs: anonymousAccessCidrs.value,
+    })
+    message.success('设置已保存')
+  } catch (error) {
+    message.error(error instanceof Error ? error.message : '设置保存失败')
+  }
 }
 
 async function updateCredentials() {
-  await api('/api/auth/credentials', { method: 'PUT', body: JSON.stringify(credentials) })
-  message.success('账号已修改，请重新登录')
-  auth.clear()
-  window.location.assign('/login')
+  try {
+    await api('/api/auth/credentials', { method: 'PUT', body: JSON.stringify(credentials) })
+    message.success('账号已修改，请重新登录')
+    auth.clear()
+    window.location.assign('/login')
+  } catch (error) {
+    message.error(error instanceof Error ? error.message : '账号修改失败')
+  }
 }
 
 async function loadPasskeys() {
@@ -87,9 +95,13 @@ async function addPasskey() {
 }
 
 async function removePasskey(id: string) {
-  await api(`/api/auth/passkeys/${encodeURIComponent(id)}`, { method: 'DELETE' })
-  await loadPasskeys()
-  message.success('Passkey 已删除')
+  try {
+    await api(`/api/auth/passkeys/${encodeURIComponent(id)}`, { method: 'DELETE' })
+    await loadPasskeys()
+    message.success('Passkey 已删除')
+  } catch (error) {
+    message.error(error instanceof Error ? error.message : 'Passkey 删除失败')
+  }
 }
 
 onMounted(async () => {

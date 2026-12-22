@@ -58,6 +58,8 @@ async function save() {
     show.value = false
     emit('saved', endpoint)
     message.success('Docker Endpoint 已保存')
+  } catch (error) {
+    message.error(error instanceof Error ? error.message : 'Docker Endpoint 保存失败')
   } finally {
     saving.value = false
   }

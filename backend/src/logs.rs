@@ -44,13 +44,12 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogWriterFactory {
 
 impl Write for LogWriter {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        io::stdout().write_all(buffer)?;
         self.buffer.extend_from_slice(buffer);
         Ok(buffer.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        io::stdout().flush()
+        Ok(())
     }
 }
 
@@ -60,11 +59,13 @@ impl Drop for LogWriter {
         if line.is_empty() {
             return;
         }
-        append_file(&line);
+        // 在锁内一次性输出完整一行到 stdout，避免并发日志行粘连。
         let mut logs = LOGS
             .get_or_init(|| Mutex::new(VecDeque::with_capacity(MAX_LOGS)))
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = writeln!(io::stdout().lock(), "{line}");
+        append_file(&line);
         if logs.len() == MAX_LOGS {
             logs.pop_front();
         }

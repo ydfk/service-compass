@@ -1118,3 +1118,238 @@ async fn services_can_be_updated_in_batch() {
     assert_eq!(updated, 2);
     assert_eq!(rules, 1);
 }
+
+
+#[tokio::test]
+async fn local_mode_requires_local_url_and_probes_exact_local_target() {
+    async fn ok_server() -> (String, Arc<AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&hits);
+        let router = axum::Router::new().route(
+            "/",
+            axum::routing::get(move || {
+                let counter = Arc::clone(&counter);
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    (StatusCode::OK, "ok")
+                }
+            }),
+        );
+        tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        (format!("http://{address}/"), hits)
+    }
+
+    let (local_url, local_hits) = ok_server().await;
+    let (public_url, public_hits) = ok_server().await;
+    let state = test_state().await;
+    let app = app(state.clone(), Path::new("missing"));
+    let token = login_token(&app).await;
+
+    // 选择内网地址但未填 local_url（即使有 public_url）应拒绝保存。
+    let missing_local = app
+        .clone()
+        .oneshot(
+            Request::post("/api/services")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "group_id": null,
+                        "name": "Missing Local",
+                        "public_url": public_url,
+                        "create_monitor": true,
+                        "monitor": {
+                            "name": "Local Only",
+                            "monitor_type": "http",
+                            "target_url_mode": "local"
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_local.status(), StatusCode::BAD_REQUEST);
+
+    // 填写 local_url 后创建，监控应只访问 local_url 并返回 resolved_target_url。
+    let created = app
+        .clone()
+        .oneshot(
+            Request::post("/api/services")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "group_id": null,
+                        "name": "Local Service",
+                        "local_url": local_url,
+                        "public_url": public_url,
+                        "create_monitor": true,
+                        "monitor": {
+                            "name": "Local Monitor",
+                            "monitor_type": "http",
+                            "target_url_mode": "local",
+                            "target_url": "https://stale.example.com"
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::OK);
+    let body = to_bytes(created.into_body(), 4096).await.unwrap();
+    let service: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let service_id = service["id"].as_str().unwrap().to_owned();
+
+    let list = app
+        .clone()
+        .oneshot(
+            Request::get("/api/monitors")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list.status(), StatusCode::OK);
+    let body = to_bytes(list.into_body(), 8192).await.unwrap();
+    let monitors: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let monitor = &monitors[0];
+    let monitor_id = monitor["id"].as_str().unwrap().to_owned();
+    assert_eq!(monitor["target_url_mode"], "local");
+    assert!(monitor["target_url"].is_null());
+    assert_eq!(monitor["resolved_target_url"], local_url);
+
+    let test_resp = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/monitors/{monitor_id}/test"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(test_resp.status(), StatusCode::OK);
+    let body = to_bytes(test_resp.into_body(), 4096).await.unwrap();
+    let result: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(result["status"], "up");
+    assert_eq!(local_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(public_hits.load(Ordering::SeqCst), 0);
+
+    // 模拟下一次检查在未来，更新监控后应立即重置 next_check_at。
+    let future = (Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+    sqlx::query("UPDATE monitor_states SET next_check_at = ? WHERE monitor_id = ?")
+        .bind(&future)
+        .bind(&monitor_id)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+
+    let updated = app
+        .oneshot(
+            Request::put(format!("/api/monitors/{monitor_id}"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "service_id": service_id,
+                        "name": "Local Monitor Updated",
+                        "monitor_type": "http",
+                        "target_url_mode": "local",
+                        "target_url": "https://stale-again.example.com"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.status(), StatusCode::OK);
+    let body = to_bytes(updated.into_body(), 4096).await.unwrap();
+    let updated_monitor: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(updated_monitor["target_url"].is_null());
+    let next_check_at: String =
+        sqlx::query_scalar("SELECT next_check_at FROM monitor_states WHERE monitor_id = ?")
+            .bind(&monitor_id)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+    assert!(next_check_at < future);
+}
+
+#[tokio::test]
+async fn notification_channel_redacts_secrets_and_preserves_blank_updates() {
+    let state = test_state().await;
+    let app = app(state.clone(), Path::new("missing"));
+    let token = login_token(&app).await;
+
+    let created = app
+        .clone()
+        .oneshot(
+            Request::post("/api/notifications/channels")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "Bark Test",
+                        "channel_type": "bark",
+                        "enabled": true,
+                        "config": {
+                            "server_url": "https://api.day.app",
+                            "device_key": "top-secret-device-key"
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::OK);
+    let body = to_bytes(created.into_body(), 4096).await.unwrap();
+    let channel: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let channel_id = channel["id"].as_str().unwrap().to_owned();
+    assert!(channel["config"].get("device_key").is_none());
+    assert_eq!(channel["config"]["has_device_key"], true);
+
+    let updated = app
+        .oneshot(
+            Request::put(format!("/api/notifications/channels/{channel_id}"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "Bark Updated",
+                        "channel_type": "bark",
+                        "enabled": true,
+                        "config": {
+                            "server_url": "https://bark.example.com",
+                            "device_key": ""
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.status(), StatusCode::OK);
+    let secret: String =
+        sqlx::query_scalar("SELECT config_secret FROM notification_channels WHERE id = ?")
+            .bind(&channel_id)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+    let decrypted: serde_json::Value =
+        serde_json::from_str(&state.secrets.decrypt(&secret).unwrap()).unwrap();
+    assert_eq!(decrypted["device_key"], "top-secret-device-key");
+    assert_eq!(decrypted["server_url"], "https://bark.example.com");
+}

@@ -6,11 +6,53 @@ pub mod synology_chat;
 pub mod webhook;
 
 use anyhow::{Context, Result, bail};
+use reqwest::Client;
 use serde::Serialize;
 use serde_json::Value;
-use std::{error::Error, fmt};
+use std::{
+    error::Error,
+    fmt,
+    sync::OnceLock,
+    time::Duration,
+};
 
-use crate::{models::notification::NotificationEvent, time};
+use crate::{
+    models::{monitor::MonitorRow, notification::NotificationEvent},
+    monitor, time,
+};
+
+/// 复用的通知 HTTP 客户端，避免无超时请求阻塞通知聚合队列。
+pub fn http_client() -> &'static Client {
+    static CLIENT: OnceLock<Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(15))
+            .build()
+            .expect("无法初始化通知 HTTP 客户端")
+    })
+}
+
+/// 根据监控地址来源解析实际目标，用于通知展示。
+pub fn resolve_monitor_target(
+    monitor: &MonitorRow,
+    local_url: Option<&str>,
+    public_url: Option<&str>,
+) -> Option<String> {
+    if matches!(monitor.monitor_type.as_str(), "http" | "http_keyword") {
+        let resolved = match monitor.target_url_mode.as_str() {
+            "custom" => monitor::http::clean_url(monitor.target_url.clone()),
+            "local" => monitor::http::clean_url(local_url.map(ToOwned::to_owned)),
+            "public" => monitor::http::clean_url(public_url.map(ToOwned::to_owned)),
+            _ => None,
+        };
+        if resolved.is_some() {
+            return resolved;
+        }
+    }
+    monitor::http::clean_url(monitor.target_url.clone())
+        .or_else(|| monitor::http::clean_url(monitor.domain.clone()))
+}
 
 #[derive(Clone, Debug, Serialize)]
 pub struct SendResult {

@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::OnceLock};
 
 use axum::http::StatusCode;
 use chrono::Utc;
@@ -282,15 +282,39 @@ async fn save_local(
     })
 }
 
+/// 上传备份使用的 HTTP 客户端（长超时，支持大文件）。
+fn upload_client() -> &'static Client {
+    static CLIENT: OnceLock<Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(300))
+            .build()
+            .expect("无法初始化备份上传 HTTP 客户端")
+    })
+}
+
+/// 测试备份目标连通性使用的 HTTP 客户端（短超时）。
+fn test_client() -> &'static Client {
+    static CLIENT: OnceLock<Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
+            .build()
+            .expect("无法初始化备份测试 HTTP 客户端")
+    })
+}
+
 async fn save_webdav(
     state: &AppState,
     config: &BackupConfigRow,
     filename: &str,
     bytes: Vec<u8>,
 ) -> AppResult<TargetResult> {
-    let client = Client::new();
-    let result = put_webdav(state, config, &client, filename, bytes).await?;
-    if let Err(error) = cleanup_webdav(state, config, &client).await {
+    let client = upload_client();
+    let result = put_webdav(state, config, client, filename, bytes).await?;
+    if let Err(error) = cleanup_webdav(state, config, client).await {
         tracing::warn!(?error, "WebDAV 旧备份清理失败");
     }
     Ok(result)
@@ -302,12 +326,12 @@ async fn test_webdav(
     filename: &str,
     bytes: Vec<u8>,
 ) -> AppResult<TargetResult> {
-    let client = Client::new();
+    let client = test_client();
     let base = webdav_base(config)?;
     let propfind = webdav_request(
         state,
         config,
-        &client,
+        client,
         Method::from_bytes(b"PROPFIND").unwrap(),
         &base,
     )
@@ -319,7 +343,7 @@ async fn test_webdav(
         let mkcol = webdav_request(
             state,
             config,
-            &client,
+            client,
             Method::from_bytes(b"MKCOL").unwrap(),
             &base,
         )
@@ -330,9 +354,9 @@ async fn test_webdav(
     } else {
         ensure_http_success("WebDAV 目录不可用", propfind).await?;
     }
-    let result = put_webdav(state, config, &client, filename, bytes).await?;
+    let result = put_webdav(state, config, client, filename, bytes).await?;
     let delete_url = format!("{}/{}", base.trim_end_matches('/'), filename);
-    let _ = webdav_request(state, config, &client, Method::DELETE, &delete_url)
+    let _ = webdav_request(state, config, client, Method::DELETE, &delete_url)
         .send()
         .await;
     Ok(result)
@@ -461,9 +485,9 @@ async fn save_oss(
     filename: &str,
     bytes: Vec<u8>,
 ) -> AppResult<TargetResult> {
-    let client = Client::new();
+    let client = upload_client();
     let target = oss_target(state, config)?;
-    let response = oss::put_object(&client, &target, filename, bytes).await?;
+    let response = oss::put_object(client, &target, filename, bytes).await?;
     ensure_oss_success("阿里云 OSS 上传失败", response)
 }
 
@@ -473,11 +497,11 @@ async fn test_oss(
     filename: &str,
     bytes: Vec<u8>,
 ) -> AppResult<TargetResult> {
-    let client = Client::new();
+    let client = test_client();
     let target = oss_target(state, config)?;
-    let response = oss::put_object(&client, &target, filename, bytes).await?;
+    let response = oss::put_object(client, &target, filename, bytes).await?;
     let result = ensure_oss_success("阿里云 OSS 测试上传失败", response)?;
-    let _ = oss::delete_object(&client, &target, filename).await;
+    let _ = oss::delete_object(client, &target, filename).await;
     Ok(result)
 }
 

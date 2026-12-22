@@ -120,10 +120,13 @@ const filteredMonitors = computed(() =>
         monitor.name,
         monitor.monitor_type,
         monitor.target_url,
+        monitor.resolved_target_url,
         monitor.domain,
         monitor.auth_username,
         monitor.last_error,
         service?.name,
+        service?.local_url,
+        service?.public_url,
         service?.docker_name,
         service?.docker_image,
         group?.name,
@@ -325,6 +328,16 @@ function monitorTarget(monitor: Monitor) {
     const database = monitor.domain || '未填写数据库'
     return `${host}:${port} / ${database}`
   }
+  if (monitor.monitor_type === 'http' || monitor.monitor_type === 'http_keyword') {
+    const service = monitor.service_id ? serviceById.value.get(monitor.service_id) : null
+    if (monitor.target_url_mode === 'local') {
+      return `内网：${service?.local_url || monitor.resolved_target_url || '未配置内网地址'}`
+    }
+    if (monitor.target_url_mode === 'public') {
+      return `外网：${service?.public_url || monitor.resolved_target_url || '未配置外网地址'}`
+    }
+    return monitor.target_url || '未填写目标 URL'
+  }
   return monitor.target_url || monitor.domain || '随服务地址'
 }
 
@@ -433,18 +446,27 @@ async function load() {
 }
 
 async function test(monitor: Monitor) {
-  message.loading('正在执行检查…', { duration: 0 })
-  const result = await monitorsApi.test(monitor.id)
-  message.destroyAll()
-  if (result.status === 'up') message.success(`检查成功 · ${result.latency_ms ?? 0} ms`)
-  else message.error(result.error_message || '检查失败')
-  await load()
+  const loadingMessage = message.loading('正在执行检查…', { duration: 0 })
+  try {
+    const result = await monitorsApi.test(monitor.id)
+    if (result.status === 'up') message.success(`检查成功 · ${result.latency_ms ?? 0} ms`)
+    else message.error(result.error_message || '检查失败')
+    await load()
+  } catch (error) {
+    message.error(error instanceof Error ? error.message : '检查请求失败')
+  } finally {
+    loadingMessage.destroy()
+  }
 }
 
 async function showHistory(monitor: Monitor) {
-  selectedMonitor.value = monitor
-  checks.value = await monitorsApi.checks(monitor.id)
-  historyDrawer.value = true
+  try {
+    selectedMonitor.value = monitor
+    checks.value = await monitorsApi.checks(monitor.id)
+    historyDrawer.value = true
+  } catch (error) {
+    message.error(error instanceof Error ? error.message : '检查日志加载失败')
+  }
 }
 
 function openNotification(monitor: Monitor) {
@@ -465,13 +487,17 @@ async function saveNotification() {
   notificationForm.value.notify_on_down = true
   notificationForm.value.notify_on_recovery = true
   notificationForm.value.notify_on_warning = true
-  await monitorsApi.updateNotification(monitor.id, {
-    notify_enabled: notificationForm.value.notify_enabled,
-    notification_channel_ids: notificationForm.value.notification_channel_ids,
-  })
-  notificationModal.value = false
-  message.success('监控通知设置已保存')
-  await load()
+  try {
+    await monitorsApi.updateNotification(monitor.id, {
+      notify_enabled: notificationForm.value.notify_enabled,
+      notification_channel_ids: notificationForm.value.notification_channel_ids,
+    })
+    notificationModal.value = false
+    message.success('监控通知设置已保存')
+    await load()
+  } catch (error) {
+    message.error(error instanceof Error ? error.message : '通知设置保存失败')
+  }
 }
 
 onMounted(load)

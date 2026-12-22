@@ -1,6 +1,9 @@
 use chrono::Utc;
 
-use crate::{models::notification::NotificationEvent, notify::dispatcher};
+use crate::{
+    models::notification::NotificationEvent,
+    notify::{self, dispatcher},
+};
 
 use super::Candidate;
 
@@ -19,11 +22,11 @@ pub(super) fn individual_event(candidate: &Candidate) -> NotificationEvent {
             .last_error
             .clone()
             .unwrap_or_else(|| dispatcher::default_message(&candidate.context.current_status)),
-        target: candidate
-            .monitor
-            .target_url
-            .clone()
-            .or_else(|| candidate.monitor.domain.clone()),
+        target: notify::resolve_monitor_target(
+            &candidate.monitor,
+            candidate.context.local_url.as_deref(),
+            candidate.context.public_url.as_deref(),
+        ),
         latency_ms: candidate.context.last_latency_ms,
         status_code: None,
         checked_at: candidate

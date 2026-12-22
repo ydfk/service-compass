@@ -28,6 +28,7 @@ import {
   cleanServiceInput,
   emptyHttpMonitor,
   emptyService,
+  findServiceAddressWarnings,
   monitorToInput,
   serviceCertMonitor,
   serviceDockerMonitor,
@@ -81,6 +82,10 @@ const activeSpace = computed(
     visibleSpaces.value.find((space) => space.id === activeSpaceId.value) ?? visibleSpaces.value[0],
 )
 const activeGroups = computed(() => activeSpace.value?.groups ?? visibleGroups.value)
+const allServices = computed(() => groups.value.flatMap((group) => group.services))
+const serviceAddressWarnings = computed(() =>
+  findServiceAddressWarnings(serviceForm.value, allServices.value, editingService.value?.id),
+)
 
 watch(visibleSpaces, (value) => {
   if (!value.length) {
@@ -151,12 +156,23 @@ async function saveService() {
     message.warning(validation)
     return
   }
+  const duplicateWarning =
+    serviceAddressWarnings.value.publicUrl || serviceAddressWarnings.value.localUrl
+  if (duplicateWarning) {
+    message.warning(duplicateWarning)
+    return
+  }
   const input = {
     ...cleanServiceInput(serviceForm.value),
-    monitor: serviceForm.value.create_monitor ? httpMonitor.value : null,
+    monitor: serviceForm.value.create_monitor ? { ...httpMonitor.value, enabled: true } : null,
   }
-  if (editingService.value) await servicesApi.update(editingService.value.id, input)
-  else await servicesApi.create(input)
+  try {
+    if (editingService.value) await servicesApi.update(editingService.value.id, input)
+    else await servicesApi.create(input)
+  } catch (error) {
+    message.error(error instanceof Error ? error.message : '服务保存失败')
+    return
+  }
   editorShow.value = false
   message.success(editingService.value ? '服务已更新' : '服务已添加')
   await dashboard.load()
@@ -365,6 +381,8 @@ onUnmounted(() => {
       :spaces="editorSpaces"
       :editing="Boolean(editingService)"
       :title="editorTitle"
+      :public-url-warning="serviceAddressWarnings.publicUrl"
+      :local-url-warning="serviceAddressWarnings.localUrl"
       @group-created="addEditorGroup"
       @save="saveService"
     />

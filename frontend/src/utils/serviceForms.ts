@@ -188,16 +188,20 @@ export function validateServiceDraft(input: ServiceInput, monitor: MonitorInput)
       return 'HTTP 关键字监控需要填写响应关键字，或切换为普通 HTTP'
     }
     const isHttp = ['http', 'http_keyword'].includes(monitor.monitor_type)
-    if (isHttp && monitor.target_url_mode === 'custom' && !monitor.target_url?.trim()) {
-      return '自定义监控地址不能为空'
+    if (isHttp && monitor.target_url_mode === 'custom') {
+      const targetUrl = cleanUrl(monitor.target_url)
+      if (!targetUrl) return '自定义监控地址不能为空'
+      if (!isHttpUrl(targetUrl)) return '自定义监控地址格式无效，请以 http:// 或 https:// 开头'
     }
-    if (
-      isHttp &&
-      ['local', 'public'].includes(monitor.target_url_mode) &&
-      !input.local_url?.trim() &&
-      !input.public_url?.trim()
-    ) {
-      return '监控使用服务地址时，内网地址或外网地址至少填写一个'
+    if (isHttp && monitor.target_url_mode === 'local') {
+      const localUrl = cleanUrl(input.local_url)
+      if (!localUrl) return '监控地址来源选择服务内网地址时，请先填写内网地址'
+      if (!isHttpUrl(localUrl)) return '内网地址格式无效，请以 http:// 或 https:// 开头'
+    }
+    if (isHttp && monitor.target_url_mode === 'public') {
+      const publicUrl = cleanUrl(input.public_url)
+      if (!publicUrl) return '监控地址来源选择服务外网地址时，请先填写外网地址'
+      if (!isHttpUrl(publicUrl)) return '外网地址格式无效，请以 http:// 或 https:// 开头'
     }
     if (isHttp && monitor.method === 'POST' && monitor.request_headers?.trim()) {
       try {
@@ -263,6 +267,15 @@ function normalizeServiceAddress(value?: string | null) {
     return new URL(trimmed).toString()
   } catch {
     return trimmed
+  }
+}
+
+function isHttpUrl(value: string) {
+  try {
+    const parsed = new URL(value)
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && Boolean(parsed.hostname)
+  } catch {
+    return false
   }
 }
 

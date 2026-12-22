@@ -1,4 +1,4 @@
-use std::{collections::HashSet, sync::Arc};
+use std::{collections::HashMap, sync::Arc, time::Instant};
 
 use sqlx::SqlitePool;
 use tokio::sync::RwLock;
@@ -9,7 +9,7 @@ use crate::{config::Config, crypto::SecretBox, passkey::PasskeyService};
 pub struct AppState {
     pub pool: SqlitePool,
     pub config: Arc<Config>,
-    pub sessions: Arc<RwLock<HashSet<String>>>,
+    pub sessions: Arc<RwLock<HashMap<String, Instant>>>,
     pub secrets: Arc<SecretBox>,
     pub passkeys: Arc<PasskeyService>,
 }
@@ -22,7 +22,7 @@ impl AppState {
         Ok(Self {
             pool,
             config,
-            sessions: Arc::new(RwLock::new(HashSet::new())),
+            sessions: Arc::new(RwLock::new(HashMap::new())),
             secrets,
             passkeys,
         })

@@ -38,30 +38,62 @@ pub fn validate_cidrs(value: &str) -> AppResult<()> {
 }
 
 pub fn client_ip(request: &Request) -> Option<IpAddr> {
+    let peer_ip = request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<SocketAddr>>()
+        .map(|item| item.0.ip());
+    // 若直连来源不是受信任的本地/私网代理，直接忽略转发头，防止伪造内网 IP 绕过鉴权。
+    if let Some(peer) = peer_ip
+        && !is_trusted_proxy(peer)
+    {
+        return Some(peer);
+    }
     forwarded_ip(request)
-        .or_else(|| header_ip(request, "x-forwarded-for"))
+        .or_else(|| header_ip_from_right(request, "x-forwarded-for"))
         .or_else(|| header_ip(request, "x-real-ip"))
-        .or_else(|| {
-            request
-                .extensions()
-                .get::<axum::extract::ConnectInfo<SocketAddr>>()
-                .map(|item| item.0.ip())
-        })
+        .or(peer_ip)
+}
+
+fn is_trusted_proxy(ip: IpAddr) -> bool {
+    parse_networks(DEFAULT_ANONYMOUS_CIDRS)
+        .is_ok_and(|networks| networks.into_iter().any(|network| network.contains(ip)))
 }
 
 fn forwarded_ip(request: &Request) -> Option<IpAddr> {
     let value = request.headers().get("forwarded")?.to_str().ok()?;
-    value
+    let ips = value
         .split(',')
-        .next()?
-        .split(';')
-        .find_map(|part| part.trim().strip_prefix("for="))
-        .and_then(parse_header_ip)
+        .filter_map(|entry| {
+            entry
+                .split(';')
+                .find_map(|part| part.trim().strip_prefix("for="))
+                .and_then(parse_header_ip)
+        })
+        .collect::<Vec<_>>();
+    pick_client_ip(&ips)
+}
+
+fn header_ip_from_right(request: &Request, name: &str) -> Option<IpAddr> {
+    let value = request.headers().get(name)?.to_str().ok()?;
+    let ips = value
+        .split(',')
+        .filter_map(parse_header_ip)
+        .collect::<Vec<_>>();
+    pick_client_ip(&ips)
+}
+
+/// 从右向左选取第一个非受信任代理 IP；若整条链均为私网地址，取最右端反代写入的值。
+fn pick_client_ip(ips: &[IpAddr]) -> Option<IpAddr> {
+    ips.iter()
+        .rev()
+        .find(|ip| !is_trusted_proxy(**ip))
+        .copied()
+        .or_else(|| ips.last().copied())
 }
 
 fn header_ip(request: &Request, name: &str) -> Option<IpAddr> {
     let value = request.headers().get(name)?.to_str().ok()?;
-    value.split(',').next().and_then(parse_header_ip)
+    parse_header_ip(value.split(',').next()?)
 }
 
 fn parse_header_ip(value: &str) -> Option<IpAddr> {
@@ -163,7 +195,11 @@ fn contains_v6(network: Ipv6Addr, ip: Ipv6Addr, prefix: u8) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{ip_in_list, validate_cidrs};
+    use std::net::SocketAddr;
+
+    use axum::{body::Body, extract::ConnectInfo, http::Request};
+
+    use super::{client_ip, ip_in_list, validate_cidrs};
 
     #[test]
     fn cidr_matching_supports_multiple_ranges() {
@@ -180,5 +216,42 @@ mod tests {
     #[test]
     fn invalid_cidr_is_rejected() {
         assert!(validate_cidrs("192.168.1.0/33").is_err());
+    }
+
+    #[test]
+    fn spoofed_forwarded_header_from_public_peer_is_ignored() {
+        let mut request = Request::get("/api/dashboard")
+            .header("x-forwarded-for", "127.0.0.1")
+            .header("x-real-ip", "192.168.1.10")
+            .body(Body::empty())
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(ConnectInfo("203.0.113.9:12345".parse::<SocketAddr>().unwrap()));
+        assert_eq!(client_ip(&request), Some("203.0.113.9".parse().unwrap()));
+    }
+
+    #[test]
+    fn forwarded_chain_picks_rightmost_public_ip() {
+        let mut request = Request::get("/api/dashboard")
+            .header("x-forwarded-for", "127.0.0.1, 8.8.8.8, 172.17.0.1")
+            .body(Body::empty())
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(ConnectInfo("172.17.0.1:40000".parse::<SocketAddr>().unwrap()));
+        assert_eq!(client_ip(&request), Some("8.8.8.8".parse().unwrap()));
+    }
+
+    #[test]
+    fn trusted_proxy_with_private_chain_returns_rightmost_ip() {
+        let mut request = Request::get("/api/dashboard")
+            .header("x-forwarded-for", "10.0.0.5, 192.168.1.20")
+            .body(Body::empty())
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(ConnectInfo("127.0.0.1:40000".parse::<SocketAddr>().unwrap()));
+        assert_eq!(client_ip(&request), Some("192.168.1.20".parse().unwrap()));
     }
 }

@@ -109,6 +109,8 @@ async function saveBackupConfig() {
       aliyun_oss_access_key_secret: '',
     })
     message.success('备份计划已保存')
+  } catch (error) {
+    message.error(`保存备份计划失败：${errorMessage(error)}`)
   } finally {
     loading.value = false
   }
@@ -144,6 +146,8 @@ async function exportConfig() {
   loading.value = true
   try {
     await maintenanceApi.exportConfig()
+  } catch (error) {
+    message.error(`导出配置包失败：${errorMessage(error)}`)
   } finally {
     loading.value = false
   }
@@ -155,6 +159,8 @@ async function localizeIcons() {
     const result = await maintenanceApi.localizeIcons()
     const failed = result.failed.length ? `，失败 ${result.failed.length} 个` : ''
     message.success(`已本地化 ${result.success} 个图标${failed}`)
+  } catch (error) {
+    message.error(`图标本地化失败：${errorMessage(error)}`)
   } finally {
     loading.value = false
   }
@@ -168,6 +174,8 @@ async function importConfig(event: Event) {
   try {
     const result = await maintenanceApi.importConfig(file)
     message.warning(result.message)
+  } catch (error) {
+    message.error(`导入配置包失败：${errorMessage(error)}`)
   } finally {
     loading.value = false
     input.value = ''

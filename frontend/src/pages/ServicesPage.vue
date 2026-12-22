@@ -386,7 +386,7 @@ async function saveService() {
   if (duplicateWarning) return message.warning(duplicateWarning)
   const input = {
     ...cleanServiceInput(serviceForm.value),
-    monitor: serviceForm.value.create_monitor ? httpMonitor.value : null,
+    monitor: serviceForm.value.create_monitor ? { ...httpMonitor.value, enabled: true } : null,
   }
   try {
     if (editingService.value) await servicesApi.update(editingService.value.id, input)

@@ -34,17 +34,25 @@ struct ManifestFile {
 }
 
 pub async fn create(state: &AppState, filename_prefix: &str) -> AppResult<ExportArchive> {
-    let _ = sqlx::query("PRAGMA wal_checkpoint(FULL)")
-        .execute(&state.pool)
-        .await;
     let config = (*state.config).clone();
+    // 校验是否为 SQLite 文件库，内存库直接拒绝导出。
+    database_file(&config)?;
+    let snapshot_dir = tempfile::tempdir().map_err(anyhow::Error::from)?;
+    let snapshot_path = snapshot_dir.path().join("service-compass.db");
+    let snapshot_sql_path = snapshot_path.to_string_lossy().to_string();
+    // 使用 VACUUM INTO 生成事务一致性热备份，避免并发写入期间直接拷贝主库。
+    sqlx::query("VACUUM INTO ?")
+        .bind(&snapshot_sql_path)
+        .execute(&state.pool)
+        .await?;
     let filename = format!(
         "{filename_prefix}-{}.zip",
         crate::time::filename_timestamp()
     );
-    let bytes = tokio::task::spawn_blocking(move || build_zip(&config))
+    let bytes = tokio::task::spawn_blocking(move || build_zip(&config, snapshot_path))
         .await
         .map_err(anyhow::Error::from)??;
+    drop(snapshot_dir);
     Ok(ExportArchive { filename, bytes })
 }
 
@@ -66,12 +74,9 @@ pub fn content_disposition(filename: &str) -> (header::HeaderName, String) {
     )
 }
 
-fn build_zip(config: &Config) -> AppResult<Vec<u8>> {
+fn build_zip(config: &Config, db_snapshot_path: PathBuf) -> AppResult<Vec<u8>> {
     let mut files = Vec::new();
-    files.push(read_required_file(
-        "service-compass.db",
-        database_file(config)?,
-    )?);
+    files.push(read_required_file("service-compass.db", db_snapshot_path)?);
     files.push(read_required_file(
         "secret.key",
         config.secret_file.clone(),

@@ -23,6 +23,8 @@ struct PendingEvent {
 #[derive(FromRow)]
 struct PendingContext {
     service_name: Option<String>,
+    local_url: Option<String>,
+    public_url: Option<String>,
     group_id: Option<String>,
     group_name: Option<String>,
     space_name: Option<String>,
@@ -180,7 +182,8 @@ async fn process_aggregate_recovery(
     .bind(aggregate_id)
     .fetch_all(&state.pool)
     .await?;
-    let mut candidates = Vec::with_capacity(monitor_ids.len());
+    let mut recovered = Vec::with_capacity(monitor_ids.len());
+    let mut has_unrecovered = false;
     for monitor_id in monitor_ids {
         let pending = PendingEvent {
             monitor_id,
@@ -191,16 +194,66 @@ async fn process_aggregate_recovery(
             continue;
         };
         if candidate.context.current_status != "up" {
+            has_unrecovered = true;
+            continue;
+        }
+        recovered.push(candidate);
+    }
+    if has_unrecovered {
+        let max_wait_sec =
+            policy::setting_i64(state, "notification_http_aggregation_window_sec", 120)
+                .await
+                .max(300);
+        if !aggregate_recovery_wait_expired(state, &due.channel_id, aggregate_id, max_wait_sec)
+            .await?
+        {
             postpone_aggregate_recovery(state, &due.channel_id, aggregate_id).await?;
             return Ok(());
         }
-        candidates.push(candidate);
+        tracing::info!(
+            channel_id = %due.channel_id,
+            aggregate_id,
+            recovered = recovered.len(),
+            max_wait_sec,
+            "聚合恢复等待超时，先发送已恢复服务的恢复通知"
+        );
     }
-    if candidates.is_empty() {
+    if recovered.is_empty() {
         delete_pending(state, due).await?;
         return Ok(());
     }
-    send_aggregate(state, candidates).await
+    if recovered.len() == 1 {
+        let candidate = recovered.into_iter().next().expect("应存在单个已恢复候选");
+        send_individual(state, candidate).await
+    } else {
+        send_aggregate(state, recovered).await
+    }
+}
+
+async fn aggregate_recovery_wait_expired(
+    state: &AppState,
+    channel_id: &str,
+    aggregate_id: &str,
+    max_wait_sec: i64,
+) -> Result<bool> {
+    let earliest: Option<String> = sqlx::query_scalar(
+        "SELECT MIN(created_at) FROM notification_pending_events \
+         WHERE channel_id = ? AND event_type = 'monitor_recovery' \
+         AND monitor_id IN (SELECT monitor_id FROM notification_open_events \
+                            WHERE channel_id = ? AND aggregate_id = ?)",
+    )
+    .bind(channel_id)
+    .bind(channel_id)
+    .bind(aggregate_id)
+    .fetch_optional(&state.pool)
+    .await?
+    .flatten();
+    let Some(earliest) = earliest.and_then(|value| chrono::DateTime::parse_from_rfc3339(&value).ok())
+    else {
+        return Ok(false);
+    };
+    Ok(Utc::now().signed_duration_since(earliest.with_timezone(&Utc))
+        >= ChronoDuration::seconds(max_wait_sec))
 }
 
 async fn load_open_recovery_candidate(
@@ -285,7 +338,7 @@ async fn load_candidate(state: &AppState, pending: PendingEvent) -> Result<Optio
 
 async fn load_context(state: &AppState, monitor_id: &str) -> Result<Option<PendingContext>> {
     Ok(sqlx::query_as::<_, PendingContext>(
-        "SELECT s.name AS service_name, s.group_id, g.name AS group_name, sp.name AS space_name, \
+        "SELECT s.name AS service_name, s.local_url, s.public_url, s.group_id, g.name AS group_name, sp.name AS space_name, \
          ms.current_status, ms.last_checked_at, ms.last_latency_ms, ms.last_error \
          FROM monitors m JOIN monitor_states ms ON ms.monitor_id = m.id \
          LEFT JOIN services s ON s.id = m.service_id \
@@ -328,8 +381,8 @@ async fn send_individual(state: &AppState, candidate: Candidate) -> Result<()> {
         return Ok(());
     }
     let event = message::individual_event(&candidate);
-    let client = reqwest::Client::new();
-    match notify::send(&client, &channel.channel_type, &config, &event).await {
+    let client = notify::http_client();
+    match notify::send(client, &channel.channel_type, &config, &event).await {
         Ok(result) => {
             dispatcher::record_delivery(
                 state,
@@ -377,8 +430,8 @@ async fn send_aggregate(state: &AppState, candidates: Vec<Candidate>) -> Result<
         return Ok(());
     }
     let event = message::aggregate_event(&candidates);
-    let client = reqwest::Client::new();
-    match notify::send(&client, &channel.channel_type, &config, &event).await {
+    let client = notify::http_client();
+    match notify::send(client, &channel.channel_type, &config, &event).await {
         Ok(result) => {
             record_aggregate_success(state, &candidates, &channel.id, &event_type, result).await;
             tracing::info!(

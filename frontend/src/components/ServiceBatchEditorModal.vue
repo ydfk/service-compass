@@ -70,6 +70,8 @@ async function save() {
     const result = await servicesApi.batchUpdate(input)
     show.value = false
     emit('saved', result.updated)
+  } catch (error) {
+    message.error(error instanceof Error ? error.message : '批量修改失败')
   } finally {
     saving.value = false
   }

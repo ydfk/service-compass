@@ -78,7 +78,6 @@ async fn update_channel(
     Path(id): Path<String>,
     Json(input): Json<NotificationChannelInput>,
 ) -> AppResult<Json<NotificationChannelView>> {
-    validate_channel(&input, false)?;
     if !save_channel(&state, &id, &input, false).await? {
         return Err(AppError::NotFound);
     }
@@ -123,8 +122,8 @@ async fn test_channel(
         status_code: None,
         checked_at: Utc::now().to_rfc3339(),
     };
-    let client = reqwest::Client::new();
-    let result = match notify::send(&client, &channel.channel_type, &config, &event).await {
+    let client = notify::http_client();
+    let result = match notify::send(client, &channel.channel_type, &config, &event).await {
         Ok(result) => {
             record_test_delivery(&state, &channel, &result, None).await;
             result
@@ -261,6 +260,7 @@ fn channel_view(
             });
         }
     };
+    let config = redact_channel_config(&row.channel_type, &config);
     Ok(NotificationChannelView {
         id: row.id,
         name: row.name,
@@ -269,6 +269,109 @@ fn channel_view(
         configured: true,
         config,
     })
+}
+
+/// 脱敏返回给前端的通知通道配置，避免泄露密钥、Token 和自定义请求头。
+fn redact_channel_config(channel_type: &str, config: &Value) -> Value {
+    let Some(source) = config.as_object() else {
+        return serde_json::json!({});
+    };
+    let mut masked = source.clone();
+    match channel_type {
+        "bark" => {
+            let has_device_key = masked
+                .remove("device_key")
+                .and_then(|value| value.as_str().map(|s| !s.trim().is_empty()))
+                .unwrap_or(false);
+            masked.insert("has_device_key".into(), Value::Bool(has_device_key));
+        }
+        "webhook" => {
+            if let Some(raw_url) = masked.get("url").and_then(Value::as_str) {
+                let redacted = notify::redact_sensitive_text(raw_url);
+                let has_url_secret = redacted != raw_url;
+                masked.insert("url".into(), Value::String(redacted));
+                masked.insert("has_url_secret".into(), Value::Bool(has_url_secret));
+            }
+            let has_headers = masked
+                .remove("headers")
+                .and_then(|value| value.as_object().map(|obj| !obj.is_empty()))
+                .unwrap_or(false);
+            masked.insert("has_headers".into(), Value::Bool(has_headers));
+        }
+        "synology_chat" => {
+            let mut has_token = masked
+                .remove("token")
+                .and_then(|value| value.as_str().map(|s| !s.trim().is_empty()))
+                .unwrap_or(false);
+            if let Some(raw_base) = masked.get("base_url").and_then(Value::as_str) {
+                let redacted = notify::redact_sensitive_text(raw_base);
+                if redacted != raw_base {
+                    has_token = true;
+                }
+                masked.insert("base_url".into(), Value::String(redacted));
+            }
+            masked.insert("has_token".into(), Value::Bool(has_token));
+        }
+        _ => {}
+    }
+    Value::Object(masked)
+}
+
+/// 编辑通道时将前端留空或未修改的脱敏凭据字段合并回现有配置。
+fn merge_channel_secrets(channel_type: &str, incoming: &Value, existing: Option<&Value>) -> Value {
+    let Some(incoming_obj) = incoming.as_object() else {
+        return incoming.clone();
+    };
+    let mut merged = incoming_obj.clone();
+    let Some(existing_obj) = existing.and_then(Value::as_object) else {
+        return Value::Object(merged);
+    };
+    match channel_type {
+        "bark" => {
+            let empty_key = merged
+                .get("device_key")
+                .and_then(Value::as_str)
+                .is_none_or(|value| value.trim().is_empty());
+            if empty_key && let Some(old_key) = existing_obj.get("device_key") {
+                merged.insert("device_key".into(), old_key.clone());
+            }
+        }
+        "webhook" => {
+            let headers_missing = merged
+                .get("headers")
+                .is_none_or(Value::is_null);
+            if headers_missing && let Some(old_headers) = existing_obj.get("headers") {
+                merged.insert("headers".into(), old_headers.clone());
+            }
+            if let (Some(new_url), Some(old_url)) = (
+                merged.get("url").and_then(Value::as_str),
+                existing_obj.get("url").and_then(Value::as_str),
+            ) && new_url.contains("***")
+                && notify::redact_sensitive_text(old_url) == new_url
+            {
+                merged.insert("url".into(), Value::String(old_url.to_owned()));
+            }
+        }
+        "synology_chat" => {
+            if let (Some(new_base), Some(old_base)) = (
+                merged.get("base_url").and_then(Value::as_str),
+                existing_obj.get("base_url").and_then(Value::as_str),
+            ) && new_base.contains("***")
+                && notify::redact_sensitive_text(old_base) == new_base
+            {
+                merged.insert("base_url".into(), Value::String(old_base.to_owned()));
+            }
+            let empty_token = merged
+                .get("token")
+                .and_then(Value::as_str)
+                .is_none_or(|value| value.trim().is_empty());
+            if empty_token && let Some(old_token) = existing_obj.get("token") {
+                merged.insert("token".into(), old_token.clone());
+            }
+        }
+        _ => {}
+    }
+    Value::Object(merged)
 }
 
 fn decrypt_channel_config(state: &AppState, row: &NotificationChannelRow) -> anyhow::Result<Value> {
@@ -283,13 +386,37 @@ async fn save_channel(
     insert: bool,
 ) -> AppResult<bool> {
     let secret = if let Some(config) = &input.config {
+        let effective_config = if insert {
+            config.clone()
+        } else {
+            let existing_secret: String =
+                sqlx::query_scalar("SELECT config_secret FROM notification_channels WHERE id = ?")
+                    .bind(id)
+                    .fetch_optional(&state.pool)
+                    .await?
+                    .ok_or(AppError::NotFound)?;
+            let existing_config = state
+                .secrets
+                .decrypt(&existing_secret)
+                .ok()
+                .and_then(|value| serde_json::from_str::<Value>(&value).ok());
+            merge_channel_secrets(&input.channel_type, config, existing_config.as_ref())
+        };
+        let validated_input = NotificationChannelInput {
+            name: input.name.clone(),
+            channel_type: input.channel_type.clone(),
+            enabled: input.enabled,
+            config: Some(effective_config.clone()),
+        };
+        validate_channel(&validated_input, insert)?;
         state
             .secrets
-            .encrypt(&config.to_string())
+            .encrypt(&effective_config.to_string())
             .map_err(AppError::Internal)?
     } else if insert {
         return Err(AppError::Validation("通知配置不能为空".into()));
     } else {
+        validate_channel(input, false)?;
         sqlx::query_scalar("SELECT config_secret FROM notification_channels WHERE id = ?")
             .bind(id)
             .fetch_optional(&state.pool)
@@ -407,4 +534,71 @@ fn validate_rule(input: &NotificationRuleInput) -> AppResult<()> {
         return Err(AppError::Validation("通知通道或冷却时间无效".into()));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{merge_channel_secrets, redact_channel_config};
+
+    #[test]
+    fn channel_config_redacts_sensitive_fields() {
+        let bark = redact_channel_config(
+            "bark",
+            &json!({ "server_url": "https://api.day.app", "device_key": "secret-key" }),
+        );
+        assert!(bark.get("device_key").is_none());
+        assert_eq!(bark["has_device_key"], true);
+
+        let webhook = redact_channel_config(
+            "webhook",
+            &json!({
+                "url": "https://example.com/hook?token=abc&foo=bar",
+                "headers": { "Authorization": "Bearer xyz" }
+            }),
+        );
+        assert_eq!(webhook["url"], "https://example.com/hook?token=***&foo=bar");
+        assert_eq!(webhook["has_url_secret"], true);
+        assert!(webhook.get("headers").is_none());
+        assert_eq!(webhook["has_headers"], true);
+
+        let synology = redact_channel_config(
+            "synology_chat",
+            &json!({
+                "base_url": "https://nas.local/webapi/entry.cgi?method=incoming&token=tok123",
+                "token": "tok123"
+            }),
+        );
+        assert!(synology.get("token").is_none());
+        assert_eq!(synology["has_token"], true);
+        assert_eq!(
+            synology["base_url"],
+            "https://nas.local/webapi/entry.cgi?method=incoming&token=***"
+        );
+    }
+
+    #[test]
+    fn merge_channel_secrets_preserves_blank_or_masked_values() {
+        let existing_bark = json!({ "server_url": "https://api.day.app", "device_key": "old-key" });
+        let merged_bark = merge_channel_secrets(
+            "bark",
+            &json!({ "server_url": "https://bark.example.com", "device_key": "" }),
+            Some(&existing_bark),
+        );
+        assert_eq!(merged_bark["device_key"], "old-key");
+        assert_eq!(merged_bark["server_url"], "https://bark.example.com");
+
+        let existing_webhook = json!({
+            "url": "https://example.com/hook?token=real",
+            "headers": { "Authorization": "Bearer keep" }
+        });
+        let merged_webhook = merge_channel_secrets(
+            "webhook",
+            &json!({ "url": "https://example.com/hook?token=***", "headers": null }),
+            Some(&existing_webhook),
+        );
+        assert_eq!(merged_webhook["url"], "https://example.com/hook?token=real");
+        assert_eq!(merged_webhook["headers"]["Authorization"], "Bearer keep");
+    }
 }

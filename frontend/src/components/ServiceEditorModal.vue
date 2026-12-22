@@ -89,9 +89,8 @@ const spaceOptions = computed(() =>
 )
 const monitorUrl = computed(() => {
   if (monitor.value.target_url_mode === 'custom') return monitor.value.target_url || ''
-  if (monitor.value.target_url_mode === 'local')
-    return form.value.local_url || form.value.public_url || ''
-  return form.value.public_url || form.value.local_url || ''
+  if (monitor.value.target_url_mode === 'local') return form.value.local_url || ''
+  return form.value.public_url || ''
 })
 const isHttpMonitor = computed(() => ['http', 'http_keyword'].includes(monitor.value.monitor_type))
 const canNotifyCertificate = computed(
@@ -125,6 +124,13 @@ watch(show, async (value) => {
 watch(canNotifyCertificate, (value) => {
   if (!value) form.value.cert_expiry_notify = false
 })
+
+watch(
+  () => form.value.create_monitor,
+  (enabled) => {
+    if (enabled) monitor.value.enabled = true
+  },
+)
 
 async function createGroup() {
   const name = newGroupName.value.trim()
@@ -314,6 +320,9 @@ function applyDefaultNotification() {
           v-model="monitor"
           :services="[]"
           :show-identity="false"
+          :show-enabled-switch="false"
+          :service-local-url="form.local_url"
+          :service-public-url="form.public_url"
           :allowed-types="['http', 'http_keyword', 'postgres']"
         />
         <label v-if="form.create_monitor" class="cert-toggle" :class="{ disabled: !canNotifyCertificate }">

@@ -45,8 +45,12 @@ async function endpointSaved() {
 }
 
 async function testEndpoint(endpoint: DockerEndpoint) {
-  await dockerApi.testEndpoint(endpoint.id)
-  message.success(`${endpoint.name} 连接成功`)
+  try {
+    await dockerApi.testEndpoint(endpoint.id)
+    message.success(`${endpoint.name} 连接成功`)
+  } catch (error) {
+    message.error(error instanceof Error ? error.message : `${endpoint.name} 连接失败`)
+  }
 }
 
 async function scan(endpoint: DockerEndpoint) {
@@ -54,6 +58,8 @@ async function scan(endpoint: DockerEndpoint) {
   try {
     candidates.value = await dockerApi.scan(endpoint.id)
     message.success(`发现 ${candidates.value.length} 个候选容器，未自动创建任何服务`)
+  } catch (error) {
+    message.error(error instanceof Error ? error.message : '扫描 Docker 候选失败')
   } finally {
     scanning.value = false
   }

@@ -9,7 +9,8 @@ pub async fn record_check(
     previous_status: &str,
     checked_at: &str,
 ) -> AppResult<()> {
-    let stat_date = checked_at.get(..10).unwrap_or(checked_at);
+    let stat_date = crate::time::rfc3339_date_in_configured_timezone(checked_at)
+        .unwrap_or_else(|| checked_at.get(..10).unwrap_or(checked_at).to_owned());
     let is_up = i64::from(result.status == "up");
     let is_down = i64::from(result.status == "down");
     let is_warning = i64::from(result.status == "warning");

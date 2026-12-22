@@ -63,7 +63,7 @@ pub async fn dispatch(
     } else {
         0
     };
-    let client = reqwest::Client::new();
+    let client = notify::http_client();
     let mut event = None;
     let group_burst_settings = if event_type == "monitor_down" {
         Some((
@@ -171,25 +171,26 @@ pub async fn dispatch(
                 monitor_id: monitor.id.clone(),
                 monitor_name: monitor.name.clone(),
                 check_label: check_label(monitor).into(),
-                service_name: service.as_ref().map(|item| item.0.clone()),
-                space_name: service.as_ref().and_then(|item| item.1.clone()),
-                group_name: service.as_ref().and_then(|item| item.2.clone()),
+                service_name: service.as_ref().map(|item| item.name.clone()),
+                space_name: service.as_ref().and_then(|item| item.space_name.clone()),
+                group_name: service.as_ref().and_then(|item| item.group_name.clone()),
                 status: result.status.clone(),
                 message: result
                     .error_message
                     .clone()
                     .unwrap_or_else(|| default_message(&result.status)),
-                target: monitor
-                    .target_url
-                    .clone()
-                    .or_else(|| monitor.domain.clone()),
+                target: notify::resolve_monitor_target(
+                    monitor,
+                    service.as_ref().and_then(|item| item.local_url.as_deref()),
+                    service.as_ref().and_then(|item| item.public_url.as_deref()),
+                ),
                 latency_ms: result.latency_ms,
                 status_code: result.status_code,
                 checked_at: checked_at.into(),
             });
         }
         match notify::send(
-            &client,
+            client,
             &target.channel_type,
             &config,
             event.as_ref().expect("通知事件应已初始化"),
@@ -343,13 +344,19 @@ pub(super) async fn record_delivery(
     }
 }
 
-pub(super) async fn load_service(
-    state: &AppState,
-    monitor: &MonitorRow,
-) -> Option<(String, Option<String>, Option<String>)> {
+#[derive(FromRow)]
+pub(super) struct ServiceContext {
+    name: String,
+    space_name: Option<String>,
+    group_name: Option<String>,
+    local_url: Option<String>,
+    public_url: Option<String>,
+}
+
+pub(super) async fn load_service(state: &AppState, monitor: &MonitorRow) -> Option<ServiceContext> {
     let id = monitor.service_id.as_deref()?;
     sqlx::query_as(
-        "SELECT s.name, sp.name, g.name FROM services s \
+        "SELECT s.name, sp.name AS space_name, g.name AS group_name, s.local_url, s.public_url FROM services s \
          LEFT JOIN groups g ON g.id = s.group_id \
          LEFT JOIN spaces sp ON sp.id = g.space_id WHERE s.id = ?",
     )

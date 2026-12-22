@@ -112,6 +112,7 @@ export interface Monitor {
   monitor_type: 'http' | 'http_keyword' | 'dns' | 'cert' | 'docker' | 'postgres'
   target_url?: string | null
   target_url_mode: 'custom' | UrlMode
+  resolved_target_url?: string | null
   method: string
   expected_status_min: number
   expected_status_max: number
@@ -159,6 +160,7 @@ export type MonitorInput = Omit<
   | 'has_auth_password'
   | 'has_request_body'
   | 'has_request_headers'
+  | 'resolved_target_url'
   | 'current_status'
   | 'last_checked_at'
   | 'last_latency_ms'

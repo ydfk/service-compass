@@ -1,3 +1,5 @@
+use std::time::{Duration, Instant};
+
 use argon2::{
     Argon2, PasswordHash, PasswordHasher, PasswordVerifier,
     password_hash::{SaltString, rand_core::OsRng},
@@ -63,12 +65,17 @@ pub async fn login(
     ))
 }
 
+const SESSION_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
+
 pub(crate) async fn create_session(
     state: &AppState,
     username: String,
 ) -> (String, SessionResponse) {
     let token = Uuid::new_v4().to_string();
-    state.sessions.write().await.insert(token.clone());
+    let now = Instant::now();
+    let mut sessions = state.sessions.write().await;
+    sessions.retain(|_, last_seen| now.duration_since(*last_seen) < SESSION_TTL);
+    sessions.insert(token.clone(), now);
     (token.clone(), SessionResponse { token, username })
 }
 
@@ -154,7 +161,17 @@ async fn is_token_authenticated(state: &AppState, token: Option<String>) -> bool
     let Some(token) = token else {
         return false;
     };
-    state.sessions.read().await.contains(&token)
+    let now = Instant::now();
+    let mut sessions = state.sessions.write().await;
+    let Some(last_seen) = sessions.get_mut(&token) else {
+        return false;
+    };
+    if now.duration_since(*last_seen) >= SESSION_TTL {
+        sessions.remove(&token);
+        return false;
+    }
+    *last_seen = now;
+    true
 }
 
 fn bearer_token_owned(request: &Request) -> Option<String> {

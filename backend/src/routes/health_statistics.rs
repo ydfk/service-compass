@@ -68,7 +68,7 @@ async fn health_statistics(
     Query(query): Query<HealthStatisticsQuery>,
 ) -> AppResult<Json<HealthStatisticsPayload>> {
     let range_days = parse_range_days(&query.range)?;
-    let today = Utc::now().date_naive();
+    let today = crate::time::configured_date();
     let from_date = today - Duration::days(range_days - 1);
     let space_id = normalized_filter(query.space_id);
     let group_id = normalized_filter(query.group_id);

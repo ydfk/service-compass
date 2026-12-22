@@ -371,7 +371,8 @@ fn monitor_matches_open_url(monitor: &MonitorRow, url: &Url, source_mode: &str) 
     if monitor.target_url_mode == source_mode {
         return true;
     }
-    if matches!(monitor.target_url_mode.as_str(), "local" | "public") {
+    // 保留外网监控凭据兼容内网点击，但禁止把内网监控凭据拼接到外网地址。
+    if monitor.target_url_mode == "public" && source_mode == "local" {
         return true;
     }
     monitor
@@ -510,12 +511,10 @@ fn cert_monitor_input(input: &ServiceInput, monitor: &MonitorInput) -> Option<Mo
 }
 
 fn cert_source_url(input: &ServiceInput, monitor: &MonitorInput) -> Option<String> {
-    if monitor.target_url_mode == "custom" {
-        return monitor.target_url.clone();
-    }
     match monitor.target_url_mode.as_str() {
-        "local" => input.local_url.clone().or_else(|| input.public_url.clone()),
-        "public" => input.public_url.clone().or_else(|| input.local_url.clone()),
+        "custom" => clean_url(monitor.target_url.as_deref()),
+        "local" => clean_url(input.local_url.as_deref()),
+        "public" => clean_url(input.public_url.as_deref()),
         _ => None,
     }
 }
@@ -545,6 +544,9 @@ fn validate(input: &ServiceInput) -> AppResult<()> {
                 primary_monitor_label(&monitor.monitor_type)
             );
         }
+        if monitor.service_id.is_none() {
+            monitor.service_id = Some("pending".into());
+        }
         validate_monitor_source(input, &monitor)?;
         monitors::validate_input(&monitor)?;
     }
@@ -571,35 +573,137 @@ fn validate_service_notification(input: &ServiceInput) -> AppResult<()> {
 }
 
 fn validate_monitor_source(input: &ServiceInput, monitor: &MonitorInput) -> AppResult<()> {
-    if matches!(monitor.monitor_type.as_str(), "http" | "http_keyword") {
-        if monitor.target_url_mode == "custom"
-            && monitor
-                .target_url
-                .as_deref()
-                .unwrap_or_default()
-                .trim()
-                .is_empty()
-        {
-            return Err(AppError::Validation("目标 URL 不能为空".into()));
+    if !matches!(monitor.monitor_type.as_str(), "http" | "http_keyword") {
+        return Ok(());
+    }
+    match monitor.target_url_mode.as_str() {
+        "custom" => {
+            let url = clean_url(monitor.target_url.as_deref())
+                .ok_or_else(|| AppError::Validation("目标 URL 不能为空".into()))?;
+            validate_http_url(&url, "目标 URL")?;
         }
-        if matches!(monitor.target_url_mode.as_str(), "local" | "public")
-            && input
-                .local_url
-                .as_deref()
-                .unwrap_or_default()
-                .trim()
-                .is_empty()
-            && input
-                .public_url
-                .as_deref()
-                .unwrap_or_default()
-                .trim()
-                .is_empty()
-        {
+        "local" => {
+            let url = clean_url(input.local_url.as_deref()).ok_or_else(|| {
+                AppError::Validation("监控地址来源选择服务内网地址时，请先填写内网地址".into())
+            })?;
+            validate_http_url(&url, "内网地址")?;
+        }
+        "public" => {
+            let url = clean_url(input.public_url.as_deref()).ok_or_else(|| {
+                AppError::Validation("监控地址来源选择服务外网地址时，请先填写外网地址".into())
+            })?;
+            validate_http_url(&url, "外网地址")?;
+        }
+        _ => {
             return Err(AppError::Validation(
-                "监控使用服务地址时，内网地址或外网地址至少填写一个".into(),
+                "监控地址来源仅支持 custom、local 或 public".into(),
             ));
         }
     }
     Ok(())
+}
+
+fn validate_http_url(url: &str, label: &str) -> AppResult<()> {
+    let parsed =
+        Url::parse(url).map_err(|_| AppError::Validation(format!("{label}格式无效")))?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err(AppError::Validation(format!(
+            "{label}必须以 http:// 或 https:// 开头"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{cert_source_url, monitor_matches_open_url};
+    use crate::models::{monitor::MonitorInput, monitor::MonitorRow, service::ServiceInput};
+    use reqwest::Url;
+
+    fn sample_monitor(mode: &str) -> MonitorRow {
+        MonitorRow {
+            id: "m1".into(),
+            service_id: Some("s1".into()),
+            name: "test".into(),
+            monitor_type: "http".into(),
+            target_url: None,
+            target_url_mode: mode.into(),
+            method: "GET".into(),
+            expected_status_min: 200,
+            expected_status_max: 399,
+            keyword: None,
+            interval_sec: 60,
+            timeout_sec: 10,
+            retries: 0,
+            retry_interval_sec: 5,
+            follow_redirects: true,
+            tls_verify: true,
+            request_body_type: "json".into(),
+            request_body_secret: None,
+            request_headers_secret: None,
+            auth_type: "basic".into(),
+            auth_username: Some("alice".into()),
+            auth_password_secret: Some("enc".into()),
+            domain: None,
+            record_type: "A".into(),
+            expected_value: None,
+            cert_port: 443,
+            cert_warning_days: 30,
+            cert_critical_days: 7,
+            enabled: true,
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn cert_source_url_ignores_empty_strings_and_matches_exact_mode() {
+        let input = ServiceInput {
+            group_id: None,
+            name: "svc".into(),
+            description: None,
+            icon_type: "auto".into(),
+            icon_value: None,
+            local_url: Some(String::new()),
+            public_url: Some("https://example.com".into()),
+            docker_endpoint_id: None,
+            docker_container_id: None,
+            docker_name: None,
+            docker_image: None,
+            docker_compose_project: None,
+            docker_compose_service: None,
+            enabled: true,
+            sort_order: 0,
+            create_monitor: true,
+            cert_expiry_notify: true,
+            monitor_type: "http".into(),
+            monitor_target_url_mode: "local".into(),
+            monitor: None,
+            status_notify_enabled: None,
+            status_notification_channel_ids: None,
+        };
+        let local_monitor =
+            MonitorInput::service_http("s1".into(), "m".into(), "http".into(), "local".into());
+        assert_eq!(cert_source_url(&input, &local_monitor), None);
+
+        let public_monitor =
+            MonitorInput::service_http("s1".into(), "m".into(), "http".into(), "public".into());
+        assert_eq!(
+            cert_source_url(&input, &public_monitor).as_deref(),
+            Some("https://example.com")
+        );
+    }
+
+    #[test]
+    fn local_monitor_basic_auth_does_not_apply_to_public_url() {
+        let public_url = Url::parse("https://example.com/admin").unwrap();
+        let local_url = Url::parse("http://10.0.0.2:8080/").unwrap();
+        let local_monitor = sample_monitor("local");
+        let public_monitor = sample_monitor("public");
+
+        assert!(!monitor_matches_open_url(&local_monitor, &public_url, "public"));
+        assert!(monitor_matches_open_url(&local_monitor, &local_url, "local"));
+        assert!(monitor_matches_open_url(&public_monitor, &public_url, "public"));
+        assert!(monitor_matches_open_url(&public_monitor, &local_url, "local"));
+    }
 }

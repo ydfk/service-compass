@@ -1,5 +1,7 @@
+use std::{sync::OnceLock, time::Duration};
+
 use anyhow::{Context, Result, bail};
-use reqwest::Url;
+use reqwest::{Client, Url};
 use serde_json::Value;
 
 use crate::{
@@ -23,9 +25,7 @@ pub async fn send(
         .get("verify_tls")
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    let client = reqwest::Client::builder()
-        .danger_accept_invalid_certs(!verify_tls)
-        .build()?;
+    let client = shared_client(verify_tls);
     let text = status_message(event);
     let (method, body) = build_payload(config, &endpoint.method, text);
     if endpoint.method == "chatbot" && method == "incoming" {
@@ -34,7 +34,7 @@ pub async fn send(
         );
     }
     let request_payload = body.to_string();
-    let (status, response_body) = send_request(&client, &endpoint, method, &body).await?;
+    let (status, response_body) = send_request(client, &endpoint, method, &body).await?;
     let summary = response_body.chars().take(512).collect::<String>();
     let result = SendResult {
         status_code: status.as_u16(),
@@ -84,6 +84,25 @@ async fn send_request(
     let status = response.status();
     let response_body = response.text().await.unwrap_or_default();
     Ok((status, response_body))
+}
+
+fn shared_client(verify_tls: bool) -> &'static Client {
+    static VERIFY_CLIENT: OnceLock<Client> = OnceLock::new();
+    static INSECURE_CLIENT: OnceLock<Client> = OnceLock::new();
+
+    let cell = if verify_tls {
+        &VERIFY_CLIENT
+    } else {
+        &INSECURE_CLIENT
+    };
+    cell.get_or_init(|| {
+        Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(15))
+            .danger_accept_invalid_certs(!verify_tls)
+            .build()
+            .expect("无法初始化 Synology Chat HTTP 客户端")
+    })
 }
 
 fn resolve_endpoint(config: &Value) -> Result<Endpoint> {

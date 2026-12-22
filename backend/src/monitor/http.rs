@@ -1,9 +1,25 @@
-use std::time::{Duration, Instant};
+use std::{
+    fmt,
+    sync::OnceLock,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result, bail};
 use reqwest::{Client, Method, header::CONTENT_TYPE, redirect::Policy};
 
 use crate::{models::monitor::MonitorRow, monitor::CheckResult, state::AppState};
+
+/// 仅用于标识本地配置/解密异常，避免被当作网络故障重试或计入宕机。
+#[derive(Debug)]
+struct LocalConfigError(String);
+
+impl fmt::Display for LocalConfigError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for LocalConfigError {}
 
 pub async fn check(state: &AppState, monitor: &MonitorRow) -> CheckResult {
     let attempts = monitor.retries.max(0) + 1;
@@ -14,6 +30,14 @@ pub async fn check(state: &AppState, monitor: &MonitorRow) -> CheckResult {
             Err(error) => {
                 if error.downcast_ref::<sqlx::Error>().is_some() {
                     return CheckResult::internal("HTTP 检查读取本地配置失败");
+                }
+                if let Some(config_error) = error.downcast_ref::<LocalConfigError>() {
+                    tracing::warn!(
+                        monitor_id = %monitor.id,
+                        error = %config_error,
+                        "HTTP 监控本地敏感配置异常，跳过重试"
+                    );
+                    return CheckResult::internal(config_error.to_string());
                 }
                 tracing::warn!(
                     monitor_id = %monitor.id,
@@ -38,27 +62,18 @@ async fn check_once(state: &AppState, monitor: &MonitorRow) -> Result<CheckResul
     tracing::info!(
         monitor_id = %monitor.id,
         method = %monitor.method,
+        target_url_mode = %monitor.target_url_mode,
         url = %url,
         "开始 HTTP 监控请求"
     );
-    let client = Client::builder()
-        .timeout(Duration::from_secs(monitor.timeout_sec.max(1) as u64))
-        .danger_accept_invalid_certs(!monitor.tls_verify)
-        .redirect(if monitor.follow_redirects {
-            Policy::limited(10)
-        } else {
-            Policy::none()
-        })
-        .build()?;
+    let client = shared_client(monitor.tls_verify, monitor.follow_redirects)?;
     let method = Method::from_bytes(monitor.method.as_bytes()).context("请求方法无效")?;
-    let mut request = client.request(method, &url);
+    let mut request = client
+        .request(method, &url)
+        .timeout(Duration::from_secs(monitor.timeout_sec.max(1) as u64));
     if monitor.auth_type == "basic" {
         let username = monitor.auth_username.as_deref().unwrap_or_default();
-        let password = monitor
-            .auth_password_secret
-            .as_deref()
-            .map(|secret| state.secrets.decrypt(secret))
-            .transpose()?
+        let password = secret_text(state, monitor.auth_password_secret.as_deref())?
             .unwrap_or_default();
         request = request.basic_auth(username, Some(password));
     }
@@ -130,8 +145,43 @@ fn request_error_message(error: &anyhow::Error) -> String {
     error.to_string()
 }
 
+fn shared_client(tls_verify: bool, follow_redirects: bool) -> Result<&'static Client> {
+    static VERIFY_REDIRECT: OnceLock<Client> = OnceLock::new();
+    static VERIFY_NO_REDIRECT: OnceLock<Client> = OnceLock::new();
+    static INSECURE_REDIRECT: OnceLock<Client> = OnceLock::new();
+    static INSECURE_NO_REDIRECT: OnceLock<Client> = OnceLock::new();
+
+    let cell = match (tls_verify, follow_redirects) {
+        (true, true) => &VERIFY_REDIRECT,
+        (true, false) => &VERIFY_NO_REDIRECT,
+        (false, true) => &INSECURE_REDIRECT,
+        (false, false) => &INSECURE_NO_REDIRECT,
+    };
+    if let Some(client) = cell.get() {
+        return Ok(client);
+    }
+    let client = Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .danger_accept_invalid_certs(!tls_verify)
+        .redirect(if follow_redirects {
+            Policy::limited(10)
+        } else {
+            Policy::none()
+        })
+        .build()?;
+    Ok(cell.get_or_init(|| client))
+}
+
 fn secret_text(state: &AppState, secret: Option<&str>) -> Result<Option<String>> {
-    secret.map(|value| state.secrets.decrypt(value)).transpose()
+    secret
+        .map(|value| {
+            state.secrets.decrypt(value).map_err(|_| {
+                anyhow::Error::new(LocalConfigError(
+                    "HTTP 监控敏感配置解密失败，请重新保存监控配置".into(),
+                ))
+            })
+        })
+        .transpose()
 }
 
 fn request_headers(
@@ -151,9 +201,18 @@ fn request_headers(
     ))
 }
 
-async fn resolve_url(state: &AppState, monitor: &MonitorRow) -> Result<String> {
+pub fn clean_url(value: Option<String>) -> Option<String> {
+    let trimmed = value?.trim().to_owned();
+    if trimmed.is_empty() || matches!(trimmed.as_str(), "http://" | "https://") {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+pub async fn resolve_target_url(state: &AppState, monitor: &MonitorRow) -> Result<String> {
     if monitor.target_url_mode == "custom" {
-        return monitor.target_url.clone().context("目标 URL 不能为空");
+        return clean_url(monitor.target_url.clone()).context("目标 URL 不能为空");
     }
     let service_id = monitor.service_id.as_deref().context("监控未关联服务")?;
     let row: Option<(Option<String>, Option<String>)> =
@@ -163,9 +222,29 @@ async fn resolve_url(state: &AppState, monitor: &MonitorRow) -> Result<String> {
             .await?;
     let (local, public) = row.context("关联服务不存在")?;
     match monitor.target_url_mode.as_str() {
-        "local" => local.or(public),
-        "public" => public.or(local),
-        _ => None,
+        "local" => clean_url(local).context("关联服务未配置内网地址"),
+        "public" => clean_url(public).context("关联服务未配置外网地址"),
+        _ => bail!("监控地址来源配置无效"),
     }
-    .context("关联服务没有可用地址")
+}
+
+async fn resolve_url(state: &AppState, monitor: &MonitorRow) -> Result<String> {
+    resolve_target_url(state, monitor).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clean_url;
+
+    #[test]
+    fn clean_url_filters_empty_and_scheme_only_values() {
+        assert_eq!(clean_url(None), None);
+        assert_eq!(clean_url(Some("   ".into())), None);
+        assert_eq!(clean_url(Some("http://".into())), None);
+        assert_eq!(clean_url(Some("https://".into())), None);
+        assert_eq!(
+            clean_url(Some("  http://10.0.0.2:8080/health  ".into())).as_deref(),
+            Some("http://10.0.0.2:8080/health")
+        );
+    }
 }
